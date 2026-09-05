@@ -193,3 +193,32 @@ def test_mismatched_factors_raise() -> None:
         canonicalize(np.zeros((10, 3)), np.zeros((4, 8)))
     with pytest.raises(ValueError, match="2-D"):
         canonicalize(np.zeros(10), np.zeros((3, 8)))
+
+
+@pytest.mark.parametrize("shape", [(30, 18, 3), (2, 4, 3), (4, 2, 3), (2, 3, 5)])
+def test_compact_svd_matches_dense_product_and_preserves_factor_shapes(shape) -> None:
+    n_samples, n_features, k = shape
+    beta, energy = _factors(n_samples, n_features, k)
+    result = canonicalize(beta, energy)
+    values = np.linalg.svd(beta @ energy, compute_uv=False)[:k]
+    expected = np.pad(values, (0, k - len(values)))
+    assert result.beta.shape == beta.shape
+    assert result.energy.shape == energy.shape
+    assert result.singular_values.shape == (k,)
+    assert np.allclose(result.singular_values, expected, atol=1e-10)
+    assert np.allclose(result.beta @ result.energy, beta @ energy, atol=1e-10)
+    assert np.allclose(result.beta.T @ result.beta, result.energy @ result.energy.T, atol=1e-10)
+    if k > min(n_samples, n_features):
+        assert (result.beta[:, min(n_samples, n_features) :] == 0).all()
+        assert result.tied[min(n_samples, n_features) :].all()
+
+
+def test_compact_svd_preserves_rank_deficient_and_zero_products() -> None:
+    beta, energy = _factors()
+    beta[:, 2] = beta[:, 1]
+    result = canonicalize(beta, energy)
+    assert np.allclose(result.beta @ result.energy, beta @ energy, atol=1e-10)
+    zero = canonicalize(np.zeros_like(beta), energy)
+    assert not zero.beta.any()
+    assert not zero.energy.any()
+    assert zero.tied.all()

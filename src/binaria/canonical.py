@@ -106,10 +106,10 @@ def canonicalize(
     samples and likelihoods are unchanged to that accuracy. Safe to apply
     at any point, including to a model loaded from disk.
 
-    Uses the SVD of ``beta @ energy`` rather than of either factor alone:
-    the gauge freedom acts on the pair, and only their product is
-    invariant, so the product is the only thing that can define a canonical
-    form.
+    Computes the product's SVD through reduced QR factorizations of both
+    factors. Only the small product of their triangular factors is
+    decomposed; the full sample-by-feature matrix is never formed.
+    When k exceeds a matrix dimension, excess components are zero-padded.
     """
     beta = np.asarray(beta, dtype=np.float64)
     energy = np.asarray(energy, dtype=np.float64)
@@ -121,16 +121,22 @@ def canonicalize(
         )
 
     n_components = beta.shape[1]
-    left, values, right = np.linalg.svd(beta @ energy, full_matrices=False)
-    left = left[:, :n_components]
-    values = values[:n_components]
-    right = right[:n_components]
+    if min(*beta.shape, *energy.shape) < 1:
+        raise ValueError("factors must have nonempty dimensions")
+    if not np.isfinite(beta).all() or not np.isfinite(energy).all():
+        raise ValueError("factors must contain only finite values")
+    beta_basis, beta_small = np.linalg.qr(beta, mode="reduced")
+    energy_basis, energy_small = np.linalg.qr(energy.T, mode="reduced")
+    left, values, right = np.linalg.svd(beta_small @ energy_small.T, full_matrices=False)
+    left = beta_basis @ left
+    right = right @ energy_basis.T
+    retained = len(values)
 
     # Sign convention: force the largest-magnitude entry of each left
     # vector positive, flipping the matching right vector to compensate so
     # the product is untouched. Same rule sklearn's PCA uses.
     dominant = np.argmax(np.abs(left), axis=0)
-    signs = np.sign(left[dominant, np.arange(n_components)])
+    signs = np.sign(left[dominant, np.arange(retained)])
     signs[signs == 0] = 1.0  # an all-zero column has no preferred sign
     left = left * signs
     right = right * signs[:, None]
@@ -138,9 +144,14 @@ def canonicalize(
     scale = np.sqrt(values)
     canonical_beta = left * scale
     canonical_energy = scale[:, None] * right
+    padding = n_components - retained
+    if padding:
+        canonical_beta = np.pad(canonical_beta, ((0, 0), (0, padding)))
+        canonical_energy = np.pad(canonical_energy, ((0, padding), (0, 0)))
+        values = np.pad(values, (0, padding))
 
     # Gap to the next singular value, relative to this one. The value past
-    # the final component is zero -- the product has rank k exactly -- so
+    # the final component is zero -- the product has rank at most k -- so
     # the last gap is 1 unless that component has itself collapsed.
     following = np.concatenate([values[1:], [0.0]])
     with np.errstate(divide="ignore", invalid="ignore"):
