@@ -667,3 +667,23 @@ def test_default_alpha_range_does_not_warn_for_information_criteria() -> None:
 def test_nonfinite_scores_cannot_enter_selection(bad: float) -> None:
     with pytest.raises(FloatingPointError, match="nonfinite selection scores"):
         _best_index([0.0, bad], greater_is_better=True)
+
+
+def test_worker_data_cache_releases_previous_sweep(tmp_path: Path) -> None:
+    import weakref
+
+    _DATA_CACHE.clear()
+    try:
+        previous = None
+        for index in range(3):
+            path = tmp_path / f"data-{index}.pt"
+            torch.save(torch.full((4, 3), float(index)), path)
+            current = _resolve_data(path, dtype=torch.float64, device=None)
+            assert previous is None or previous() is None
+            assert len(_DATA_CACHE) == 1
+            assert _resolve_data(path, dtype=torch.float64, device=None) is current
+            assert torch.equal(current, torch.full((4, 3), float(index), dtype=torch.float64))
+            previous = weakref.ref(current)
+            del current
+    finally:
+        _DATA_CACHE.clear()

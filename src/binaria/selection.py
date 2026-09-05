@@ -223,9 +223,8 @@ class _FitJob:
     gradient: GradientPath
 
 
-# Worker-local, keyed by (path, device). Workers are long-lived and take
-# many jobs, so without this the matrix would be re-read from disk for
-# every fit.
+# Keep only the current (path, device, dtype) in each worker. A persistent
+# pool may serve many sweeps whose temporary paths are all different.
 _DATA_CACHE: dict[tuple[str, str, str], torch.Tensor] = {}
 
 
@@ -236,6 +235,7 @@ def _resolve_data(
         return handle if device is None else handle.to(device)
     key = (str(handle), str(device), str(dtype))
     if key not in _DATA_CACHE:
+        _DATA_CACHE.clear()
         # weights_only=True: this file was written by this package moments
         # ago, but the flag costs nothing and keeps the habit right.
         loaded = torch.load(str(handle), weights_only=True)
