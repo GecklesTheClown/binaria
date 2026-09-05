@@ -226,3 +226,14 @@ def test_checkpoint_round_trips_model_and_optimizer_state(tmp_path: Path) -> Non
     assert torch.equal(restored.energy, core.energy)
     assert optimizer.state
     assert not path.with_name(path.name + ".tmp").exists()
+
+
+def test_unregularized_diagnostics_report_actual_factor_norms() -> None:
+    model = SiGMoiD(
+        2, alpha=0.0, max_iter=3, random_state=0, callbacks=[History(diagnostics=True)]
+    ).fit(_binary())
+    expected = np.square(model.embedding_).sum() + np.square(model.components_).sum()
+    assert expected > 0
+    assert model.history_.l2_penalty[-1] == pytest.approx(expected)
+    assert model.history_.factor_norm[-1] == pytest.approx(np.sqrt(expected))
+    assert model.history_.objective[-1] == model.log_likelihood_

@@ -73,7 +73,9 @@ class History:
                 "saturation_thresholds must contain unique finite values between 0 and 0.5"
             )
         self.saturation_thresholds = thresholds
-        self.saturation_fraction = {threshold: [] for threshold in thresholds}
+        self.saturation_fraction = {
+            threshold: list(self.saturation_fraction.get(threshold, [])) for threshold in thresholds
+        }
 
     def on_iteration(
         self,

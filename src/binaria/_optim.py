@@ -146,7 +146,7 @@ def fit(
         # after the update rather than the stale pre-step state.
         with torch.no_grad():
             current_ll = core.log_likelihood(data, mask=mask).item()
-            penalty = core.l2_penalty().item() if alpha else 0.0
+            penalty = core.l2_penalty().item() if alpha or callbacks else 0.0
         current_objective = current_ll - alpha * penalty
         if not math.isfinite(current_objective):
             raise FloatingPointError(

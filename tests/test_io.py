@@ -157,3 +157,16 @@ def test_load_can_map_saved_tensors_to_cpu(tmp_path: Path) -> None:
     reloaded = load(path, map_location="cpu")
     assert reloaded._core.beta.device.type == "cpu"
     assert reloaded._core.energy.device.type == "cpu"
+
+
+def test_diagnostic_history_round_trip_preserves_every_column(tmp_path: Path) -> None:
+    from binaria import History
+
+    model = _fitted(callbacks=[History(every=7, diagnostics=True, record_gradient_norm=True)])
+    path = tmp_path / "diagnostics.pt"
+    save(model, path)
+    restored = load(path)
+    assert restored.history_.as_dict() == model.history_.as_dict()
+    assert {len(values) for values in restored.history_.as_dict().values()} == {
+        len(model.history_.iteration)
+    }
