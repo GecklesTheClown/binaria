@@ -255,6 +255,7 @@ def _write_checkpoint(
     path: Path,
     fingerprint: dict[str, object],
     completed: dict[tuple[int, float, int], dict[str, object]],
+    seeds: dict[str, object],
 ) -> None:
     """
     Persist finished fits so an interrupted sweep can be resumed.
@@ -267,7 +268,7 @@ def _write_checkpoint(
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.parent / (path.name + ".tmp")
     torch.save(
-        {"fingerprint": fingerprint, "rows": list(completed.items())},
+        {"fingerprint": fingerprint, "rows": list(completed.items()), "seeds": seeds},
         tmp_path,
     )
     os.replace(tmp_path, path)
@@ -275,7 +276,7 @@ def _write_checkpoint(
 
 def _load_checkpoint(
     path: Path, fingerprint: dict[str, object]
-) -> dict[tuple[int, float, int], dict[str, object]]:
+) -> tuple[dict[tuple[int, float, int], dict[str, object]], dict[str, object] | None]:
     """
     Read a checkpoint, refusing it if the sweep it belongs to has changed.
 
@@ -303,7 +304,13 @@ def _load_checkpoint(
             f"experiments together. Delete the checkpoint to start over, or "
             f"restore the original settings to continue."
         )
-    return dict(state["rows"])
+    seeds = state.get("seeds")
+    if seeds is None and fingerprint["random_state"] is None:
+        raise ValueError(
+            "This unseeded checkpoint has no saved seed schedule and cannot be resumed "
+            "reproducibly. Use a new checkpoint to start another sweep."
+        )
+    return dict(state["rows"]), seeds
 
 
 def _execute_fit_job(job: _FitJob) -> dict[str, object]:
@@ -762,6 +769,10 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
         # same initialization" is not a meaningful notion between them.
         partition_seeds = seed_rng.integers(0, 2**31 - 1, size=n_repeats)
         init_seeds = seed_rng.integers(0, 2**31 - 1, size=(len(components), n_repeats))
+        seeds: dict[str, object] = {
+            "partition": partition_seeds.tolist(),
+            "initialization": init_seeds.tolist(),
+        }
 
         rows: dict[str, list[object]] = {name: [] for name in _RESULT_COLUMNS}
         unconverged: list[tuple[int, int]] = []
@@ -810,7 +821,21 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
         checkpoint_path = Path(self.checkpoint) if self.checkpoint is not None else None
         completed: dict[tuple[int, float, int], dict[str, object]] = {}
         if checkpoint_path is not None and checkpoint_path.exists():
-            completed = _load_checkpoint(checkpoint_path, fingerprint)
+            completed, saved_seeds = _load_checkpoint(checkpoint_path, fingerprint)
+            if saved_seeds is not None:
+                seeds = saved_seeds
+                partition_seeds = np.asarray(seeds["partition"], dtype=np.int64)
+                init_seeds = np.asarray(seeds["initialization"], dtype=np.int64)
+                if partition_seeds.shape != (n_repeats,) or init_seeds.shape != (
+                    len(components),
+                    n_repeats,
+                ):
+                    raise ValueError("Checkpoint seed schedule does not match the sweep shape")
+
+        # Save the entire experiment before the first fit, including when
+        # random_state=None. Completed rows alone cannot recover future seeds.
+        if checkpoint_path is not None:
+            _write_checkpoint(checkpoint_path, fingerprint, completed, seeds)
 
         # Repeats are the OUTER loop, so after each pass every cell has the
         # same number of observations on the same partitions. Adapting per
@@ -857,7 +882,7 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
                 )
                 completed.update(fresh)
                 if checkpoint_path is not None and fresh:
-                    _write_checkpoint(checkpoint_path, fingerprint, completed)
+                    _write_checkpoint(checkpoint_path, fingerprint, completed, seeds)
 
                 # Rebuilt in job order rather than completion order, so a
                 # resumed or parallel sweep produces the same cv_results_

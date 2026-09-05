@@ -185,3 +185,54 @@ def test_checkpoint_creates_missing_parent_directories(tmp_path: Path) -> None:
     path = tmp_path / "runs" / "today" / "sweep.pt"
     _run(_binary(), checkpoint=path)
     assert path.exists()
+
+
+def test_unseeded_partial_resume_preserves_pairing_and_results(tmp_path: Path) -> None:
+    data = _binary()
+    path = tmp_path / "unseeded.pt"
+    first = _run(data, checkpoint=path, random_state=None)
+    state = torch.load(path, weights_only=False)
+    # Include a partially completed repeat, not just whole waves.
+    state["rows"] = state["rows"][:7]
+    torch.save(state, path)
+
+    resumed = _run(data, checkpoint=path, random_state=None)
+
+    for column in ("init_seed", "partition_seed", "score"):
+        assert np.array_equal(first.cv_results_[column], resumed.cv_results_[column])
+    assert resumed.best_n_components_ == first.best_n_components_
+    assert resumed.best_alpha_ == first.best_alpha_
+    for repeat in range(3):
+        seeds = resumed.cv_results_["partition_seed"][resumed.cv_results_["repeat"] == repeat]
+        assert len(set(seeds)) == 1
+
+
+def test_seed_schedule_survives_interruption_before_first_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import binaria.selection as selection
+
+    def interrupted(job):
+        raise RuntimeError("interrupted before first result")
+
+    path = tmp_path / "empty.pt"
+    with monkeypatch.context() as patch:
+        patch.setattr(selection, "_execute_fit_job", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            _run(_binary(), checkpoint=path, random_state=None)
+    state = torch.load(path, weights_only=False)
+    assert state["rows"] == []
+    resumed = _run(_binary(), checkpoint=path, random_state=None)
+    expected = np.repeat(state["seeds"]["partition"], 6)
+    assert np.array_equal(resumed.cv_results_["partition_seed"], expected)
+
+
+def test_legacy_unseeded_checkpoint_is_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "legacy.pt"
+    data = _binary()
+    _run(data, checkpoint=path, random_state=None)
+    state = torch.load(path, weights_only=False)
+    del state["seeds"]
+    torch.save(state, path)
+    with pytest.raises(ValueError, match="no saved seed schedule"):
+        _run(data, checkpoint=path, random_state=None)

@@ -127,6 +127,11 @@ interrupted sweep reuse completed fits. See
 [`examples/multi_gpu_sweep.py`](examples/multi_gpu_sweep.py) for a complete
 script.
 
+The checkpoint saves the complete initialization and partition seed schedule
+before fitting, including when `random_state=None`. Resuming therefore preserves
+the original experiment. Older checkpoints without a seed schedule can only be
+resumed when they used an explicit `random_state`.
+
 ## Documentation
 
 NumPy input uses the CPU unless `device` is set. A PyTorch tensor stays on
