@@ -54,3 +54,15 @@ def test_to_output_detaches_without_moving_torch_results() -> None:
 def test_to_output_rejects_unknown_formats() -> None:
     with pytest.raises(ValueError, match="Unknown output format"):
         to_output(torch.ones(1), output="list")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("value", [np.array([[1 + 2j, 0 + 3j]]), torch.tensor([[1 + 0j, 0 + 0j]])])
+def test_complex_input_is_rejected_before_imaginary_values_can_be_discarded(value) -> None:
+    with pytest.raises(ValueError, match="Complex data not supported"):
+        validate_binary_matrix(value)
+
+
+def test_narrowing_dtype_cannot_make_invalid_values_binary() -> None:
+    value = np.array([[1.0 + 1e-9, 0.0]], dtype=np.float64)
+    with pytest.raises(ValueError, match="outside"):
+        validate_binary_matrix(value, dtype=torch.float32)

@@ -66,30 +66,26 @@ def validate_binary_matrix(
             "while a minimum of 1 is required."
         )
 
-    tensor = tensor.to(dtype=dtype)
+    if tensor.is_complex():
+        raise ValueError("Complex data not supported; X must be a binary (0/1) matrix.")
 
-    # Checked explicitly, with their own messages, rather than left to the
-    # binary-value check below to reject implicitly: NaN/inf are a
-    # different failure mode from "wrong but finite value", worth a
-    # message that says so directly.
-    if torch.isnan(tensor).any():
-        raise ValueError("Input contains NaN.")
-    if torch.isinf(tensor).any():
-        raise ValueError("Input contains infinity.")
-    # Checked ahead of the general binary-value check, with sklearn's own
-    # conventional phrasing ("Negative values in data"): declaring the
-    # positive_only tag means sklearn's own tooling specifically probes for
-    # this exact message on negative input, not just any rejection.
-    if bool((tensor < 0).any()):
-        raise ValueError(
-            "Negative values in data are not allowed. X must be a binary (0/1) matrix."
-        )
-
-    unique_values = torch.unique(tensor)
-    if not torch.all((unique_values == 0) | (unique_values == 1)):
+    # The normal path is a linear predicate, not a sort of the full matrix.
+    # Check before narrowing dtype so near-binary values cannot round to 0/1.
+    if not bool(((tensor == 0) | (tensor == 1)).all()):
+        if bool(torch.isnan(tensor).any()):
+            raise ValueError("Input contains NaN.")
+        if bool(torch.isinf(tensor).any()):
+            raise ValueError("Input contains infinity.")
+        if bool((tensor < 0).any()):
+            raise ValueError(
+                "Negative values in data are not allowed. X must be a binary (0/1) matrix."
+            )
+        unique_values = torch.unique(tensor)
         raise ValueError(
             f"Expected a binary (0/1) matrix, got values outside {{0, 1}}: {unique_values.tolist()}"
         )
+
+    tensor = tensor.to(dtype=dtype)
 
     if device is not None:
         tensor = tensor.to(device=device)
