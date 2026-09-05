@@ -280,3 +280,25 @@ def test_sample_only_ever_emits_latent_states_seen_in_training() -> None:
     # And every achievable probability row is one of the training rows.
     achievable = {tuple(np.round(row, 12)) for row in training_probabilities}
     assert len(achievable) <= 40
+
+
+def test_binary_pipeline_preserves_feature_metadata_and_frozen_loadings() -> None:
+    from sklearn.base import clone
+    from sklearn.pipeline import Pipeline
+
+    model = SiGMoiD(3, max_iter=5, random_state=0)
+    assert not hasattr(model, "n_features_in_")
+    data = _binary()
+    pipeline = Pipeline([("factors", model)])
+    fitted_embedding = pipeline.fit_transform(data)
+    assert pipeline.n_features_in_ == data.shape[1]
+    assert model.n_features_in_ == data.shape[1]
+    assert np.array_equal(fitted_embedding, model.embedding_)
+    energy = model.components_.copy()
+    assert pipeline.transform(data[:4]).shape == (4, 3)
+    assert np.array_equal(model.components_, energy)
+    assert not hasattr(clone(model), "n_features_in_")
+    with pytest.raises(ValueError, match="features"):
+        pipeline.transform(data[:, :-1])
+    model.fit(data[:, :-1])
+    assert model.n_features_in_ == data.shape[1] - 1

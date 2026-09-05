@@ -329,6 +329,7 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
         )
 
         self._core = core
+        self.n_features_in_ = n_features
         self.components_ = to_output(core.energy, output="numpy")
         self.embedding_ = to_output(core.beta, output="numpy")
         self.n_iter_ = result.n_iter

@@ -94,6 +94,7 @@ def load(path: str | Path, *, map_location: str | torch.device | None = "cpu") -
     )
 
     estimator._core = core
+    estimator.n_features_in_ = energy.shape[1]
     estimator.components_ = to_output(core.energy, output="numpy")
     estimator.embedding_ = to_output(core.beta, output="numpy")
     estimator.n_iter_ = state["n_iter_"]

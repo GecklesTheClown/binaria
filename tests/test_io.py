@@ -170,3 +170,11 @@ def test_diagnostic_history_round_trip_preserves_every_column(tmp_path: Path) ->
     assert {len(values) for values in restored.history_.as_dict().values()} == {
         len(model.history_.iteration)
     }
+
+
+def test_feature_metadata_is_restored_from_saved_factors(tmp_path: Path) -> None:
+    model = _fitted()
+    path = tmp_path / "features.pt"
+    save(model, path)
+    restored = load(path)
+    assert restored.n_features_in_ == model.n_features_in_ == model.components_.shape[1]

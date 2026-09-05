@@ -687,3 +687,11 @@ def test_worker_data_cache_releases_previous_sweep(tmp_path: Path) -> None:
             del current
     finally:
         _DATA_CACHE.clear()
+
+
+def test_selector_records_input_feature_count() -> None:
+    selector = SiGMoiDSelector([1], alpha_range=(0.1,), n_repeats=2, max_iter=2)
+    assert not hasattr(selector, "n_features_in_")
+    with pytest.warns(UserWarning, match="did not converge"):
+        selector.fit(np.zeros((4, 6)))
+    assert selector.n_features_in_ == 6

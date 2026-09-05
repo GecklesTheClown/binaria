@@ -499,6 +499,7 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
         self.tied_n_components_ = np.asarray(sorted({k for k, _ in tied}))
         self.best_n_components_, self.best_alpha_ = int(best_cell[0]), float(best_cell[1])
         self.best_score_ = float(np.median(scores[best_cell]))
+        self.n_features_in_ = data.shape[1]
         if self.audit:
             self.audit_trail_ = self._build_audit_trail(
                 fingerprint=fingerprint,
