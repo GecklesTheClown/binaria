@@ -185,6 +185,8 @@ def _best_index(scores: Sequence[float], *, greater_is_better: bool) -> int:
     # than re-deriving argmin/argmax, so a criterion is not ranked
     # backwards at one call site while being right at another.
     values = np.asarray(scores, dtype=float)
+    if not np.isfinite(values).all():
+        raise FloatingPointError("Cannot rank nonfinite selection scores")
     return int(np.argmax(values) if greater_is_better else np.argmin(values))
 
 
@@ -359,37 +361,45 @@ def _execute_fit_job(job: _FitJob) -> dict[str, object]:
         generator=generator,
     )
 
-    result = _fit_core(
-        core,
-        data,
-        mask=train_mask,
-        max_iter=job.max_iter,
-        tol=job.tol,
-        patience=job.patience,
-        stopping_rule=job.stopping_rule,
-        lr=job.learning_rate,
-        optimizer=job.optimizer,
-        gradient=job.gradient,
-        alpha=alpha,
-    )
+    try:
+        result = _fit_core(
+            core,
+            data,
+            mask=train_mask,
+            max_iter=job.max_iter,
+            tol=job.tol,
+            patience=job.patience,
+            stopping_rule=job.stopping_rule,
+            lr=job.learning_rate,
+            optimizer=job.optimizer,
+            gradient=job.gradient,
+            alpha=alpha,
+        )
 
-    with torch.no_grad():
-        if criterion.requires_masking:
-            # Fit LL is on the training mask; the score is the
-            # complement. make_block_mask holds out exactly
-            # (S//2)*(N//2) entries for a given shape, so this sum is
-            # comparable across repeats without normalising.
-            log_likelihood = core.log_likelihood(data, mask=train_mask).item()
-            score = core.log_likelihood(data, mask=test_mask).item()
-            n_params: int | None = None
-        else:
-            log_likelihood = core.log_likelihood(data).item()
-            n_params = param_count(n_samples, n_components, n_features)
-            score = (
-                aic(log_likelihood, n_params)
-                if criterion.name == "aic"
-                else bic(log_likelihood, n_params, n_samples)
-            )
+        with torch.no_grad():
+            if criterion.requires_masking:
+                # Fit LL is on the training mask; the score is the
+                # complement. make_block_mask holds out exactly
+                # (S//2)*(N//2) entries for a given shape, so this sum is
+                # comparable across repeats without normalising.
+                log_likelihood = core.log_likelihood(data, mask=train_mask).item()
+                score = core.log_likelihood(data, mask=test_mask).item()
+                n_params: int | None = None
+            else:
+                log_likelihood = core.log_likelihood(data).item()
+                n_params = param_count(n_samples, n_components, n_features)
+                score = (
+                    aic(log_likelihood, n_params)
+                    if criterion.name == "aic"
+                    else bic(log_likelihood, n_params, n_samples)
+                )
+        if not math.isfinite(score) or not math.isfinite(log_likelihood):
+            raise FloatingPointError("Nonfinite selection score or training likelihood")
+    except FloatingPointError as exc:
+        raise FloatingPointError(
+            f"Fit failed for k={job.n_components}, alpha={job.alpha}, repeat={job.repeat}, "
+            f"init_seed={job.init_seed}, partition_seed={job.partition_seed}: {exc}"
+        ) from exc
 
     return {
         "n_components": n_components,
@@ -656,6 +666,8 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
         the returned p-values do not account for that selection step.
         """
         cells = list(scores)
+        if any(not np.isfinite(values).all() for values in scores.values()):
+            raise FloatingPointError("Cannot rank nonfinite selection scores")
         medians = [float(np.median(scores[cell])) for cell in cells]
         leader_index = _best_index(medians, greater_is_better=criterion.greater_is_better)
         leader = cells[leader_index]

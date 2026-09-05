@@ -389,6 +389,12 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
                 current_objective = (
                     new_core.log_likelihood(data) - self.alpha * new_core.l2_penalty()
                 ).item()
+            if not math.isfinite(current_objective):
+                raise FloatingPointError(
+                    "Nonfinite objective during beta inference; "
+                    f"optimizer={self.optimizer!r}, learning_rate={self.learning_rate}, "
+                    f"alpha={self.alpha}. Try a smaller learning rate or float64."
+                )
             if convergence.update(current_objective):
                 break
 

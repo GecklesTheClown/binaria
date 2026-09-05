@@ -661,3 +661,9 @@ def test_default_alpha_range_does_not_warn_for_information_criteria() -> None:
         warnings.simplefilter("error", UserWarning)
         with pytest.raises(UserWarning, match="did not converge"):
             selector.fit(data)  # the ONLY warning raised is the convergence one
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_scores_cannot_enter_selection(bad: float) -> None:
+    with pytest.raises(FloatingPointError, match="nonfinite selection scores"):
+        _best_index([0.0, bad], greater_is_better=True)

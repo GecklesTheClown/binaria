@@ -32,6 +32,11 @@ These are descriptions of the implemented procedure, not evidence that the
 selected value is correct for a particular dataset. Inspect `cv_results_` and
 `summary_`, and be cautious when fits have not converged.
 
+Numerical divergence is a separate failure: nonfinite objectives or scores
+raise `FloatingPointError` instead of participating in selection. The error
+identifies the failed candidate, repeat, and seeds. Reduce the learning rate
+or use float64 before retrying.
+
 ## Regularization
 
 For held-out likelihood, the default alpha grid is

@@ -209,3 +209,38 @@ def test_selector_propagates_the_energy_gradient_stopping_rule() -> None:
         ).fit(_binary())
 
     assert bool(selector.cv_results_["converged"].all())
+
+
+@pytest.mark.parametrize("gradient", ["analytic", "autograd"])
+def test_divergence_raises_instead_of_returning_an_unconverged_nan_model(gradient) -> None:
+    with pytest.raises(FloatingPointError, match=r"Nonfinite objective.*iteration"):
+        SiGMoiD(
+            2,
+            max_iter=100,
+            optimizer="sgd",
+            learning_rate=10,
+            dtype=torch.float32,
+            gradient=gradient,
+            random_state=0,
+        ).fit(_binary(40, 24))
+
+
+def test_divergent_inference_raises() -> None:
+    model = SiGMoiD(2, max_iter=3, random_state=0).fit(_binary())
+    model.set_params(optimizer="sgd", learning_rate=1e100, max_iter=20)
+    with pytest.raises(FloatingPointError, match="Nonfinite objective"):
+        model.transform(_binary())
+
+
+def test_divergent_selection_identifies_the_failed_job() -> None:
+    with pytest.raises(FloatingPointError, match=r"k=1, alpha=0\.1, repeat=0"):
+        SiGMoiDSelector(
+            [1, 2],
+            alpha_range=(0.1,),
+            n_repeats=2,
+            max_iter=100,
+            optimizer="sgd",
+            learning_rate=10,
+            dtype=torch.float32,
+            random_state=0,
+        ).fit(_binary(40, 24))

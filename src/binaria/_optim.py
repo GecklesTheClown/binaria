@@ -1,3 +1,4 @@
+import math
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -147,6 +148,12 @@ def fit(
             current_ll = core.log_likelihood(data, mask=mask).item()
             penalty = core.l2_penalty().item() if alpha else 0.0
         current_objective = current_ll - alpha * penalty
+        if not math.isfinite(current_objective):
+            raise FloatingPointError(
+                f"Nonfinite objective at iteration {n_iter}; "
+                f"optimizer={optimizer!r}, learning_rate={lr}, alpha={alpha}. "
+                "Try a smaller learning rate or float64."
+            )
 
         if stopping_rule == "objective":
             just_converged = convergence.update(current_objective)
@@ -158,6 +165,8 @@ def fit(
                 if energy_norm > 0.0
                 else float("inf")
             )
+            if energy_norm > 0.0 and not math.isfinite(statistic):
+                raise FloatingPointError(f"Nonfinite energy gradient at iteration {n_iter}")
             just_converged = convergence.update_statistic(statistic)
         is_final = just_converged or n_iter == max_iter
         state = IterationState(
