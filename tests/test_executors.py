@@ -135,3 +135,40 @@ def test_default_executor_is_serial_and_leaves_no_staging_behind() -> None:
 
     after = {p.name for p in Path(tempfile.gettempdir()).glob("binaria-sweep-*")}
     assert after == before
+
+
+def _wait_for_release(job: tuple[str, str]) -> str:
+    import time
+    from pathlib import Path
+
+    name, release = job
+    if name == "slow":
+        deadline = time.monotonic() + 20
+        while not Path(release).exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError("stream did not deliver the fast job before the slow job")
+            time.sleep(0.01)
+    return name
+
+
+def test_stream_delivers_completed_jobs_without_waiting_for_earlier_jobs(tmp_path) -> None:
+    from binaria.executors import _iter_results
+
+    release = tmp_path / "release"
+    with MultiGPUExecutor(devices=["cpu", "cpu"]) as pool:
+        stream = _iter_results(pool, _wait_for_release, [("slow", str(release)), ("fast", "")])
+        try:
+            assert next(stream) == (1, "fast")
+        finally:
+            release.touch()
+        assert list(stream) == [(0, "slow")]
+
+
+def test_custom_map_only_executor_remains_supported() -> None:
+    from binaria.executors import _iter_results
+
+    class CustomExecutor:
+        def map(self, fn, jobs):
+            return [fn(job) for job in jobs]
+
+    assert list(_iter_results(CustomExecutor(), _double, [3, 1, 2])) == [(0, 6), (1, 2), (2, 4)]

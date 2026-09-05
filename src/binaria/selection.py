@@ -32,7 +32,7 @@ from sklearn.base import BaseEstimator
 from binaria._core import Core
 from binaria._optim import GradientPath, OptimizerName, StoppingRule
 from binaria._optim import fit as _fit_core
-from binaria.executors import Executor, SerialExecutor, current_device
+from binaria.executors import Executor, SerialExecutor, _iter_results, current_device
 from binaria.validation import validate_binary_matrix
 
 
@@ -799,10 +799,6 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
         # worker pins its own device and may not be the one that saved it.
         staging: tempfile.TemporaryDirectory[str] | None = None
         data_handle: object = data
-        if not isinstance(executor, SerialExecutor):
-            staging = tempfile.TemporaryDirectory(prefix="binaria-sweep-")
-            data_handle = os.path.join(staging.name, "data.pt")
-            torch.save(data.cpu(), data_handle)
 
         # Everything that could change a fit's result. Deliberately
         # exhaustive rather than minimal: a missing entry here means a
@@ -849,64 +845,52 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
         if checkpoint_path is not None:
             _write_checkpoint(checkpoint_path, fingerprint, completed, seeds)
 
-        # Repeats are the OUTER loop, so after each pass every cell has the
-        # same number of observations on the same partitions. Adapting per
-        # cell would stop them sharing partitions, destroying the pairing
-        # above. It also makes every pass boundary a balanced snapshot, and
-        # therefore a natural checkpoint.
+        # Plan all repeats up front. Identified completions can be persisted
+        # immediately without imposing a barrier at the end of each repeat.
         try:
-            for repeat in range(n_repeats):
-                wave = [
-                    _FitJob(
-                        data=data_handle,
-                        criterion=criterion,
-                        n_components=n_components,
-                        alpha=alpha,
-                        repeat=repeat,
-                        init_seed=int(init_seeds[k_index, repeat]),
-                        partition_seed=(
-                            int(partition_seeds[repeat]) if criterion.requires_masking else None
-                        ),
-                        device=device,
-                        dtype=self.dtype,
-                        max_iter=self.max_iter,
-                        tol=self.tol,
-                        patience=self.patience,
-                        stopping_rule=self.stopping_rule,
-                        learning_rate=self.learning_rate,
-                        optimizer=self.optimizer,
-                        gradient=self.gradient,
-                    )
-                    for k_index, n_components, alpha in cells
-                ]
-                # Anything already on disk from an interrupted run is reused
-                # rather than refitted. Safe because a fit is a pure function
-                # of (data, k, alpha, init_seed, partition_seed) and all of
-                # those are pinned before the loop starts -- which is why the
-                # fingerprint has to be strict about every input.
-                pending = [job for job in wave if _job_key(job) not in completed]
-                fresh = dict(
-                    zip(
-                        (_job_key(job) for job in pending),
-                        executor.map(_execute_fit_job, pending),
-                        strict=True,
-                    )
+            if not isinstance(executor, SerialExecutor):
+                staging = tempfile.TemporaryDirectory(prefix="binaria-sweep-")
+                data_handle = os.path.join(staging.name, "data.pt")
+                torch.save(data.cpu(), data_handle)
+            jobs = [
+                _FitJob(
+                    data=data_handle,
+                    criterion=criterion,
+                    n_components=n_components,
+                    alpha=alpha,
+                    repeat=repeat,
+                    init_seed=int(init_seeds[k_index, repeat]),
+                    partition_seed=(
+                        int(partition_seeds[repeat]) if criterion.requires_masking else None
+                    ),
+                    device=device,
+                    dtype=self.dtype,
+                    max_iter=self.max_iter,
+                    tol=self.tol,
+                    patience=self.patience,
+                    stopping_rule=self.stopping_rule,
+                    learning_rate=self.learning_rate,
+                    optimizer=self.optimizer,
+                    gradient=self.gradient,
                 )
-                completed.update(fresh)
-                if checkpoint_path is not None and fresh:
+                for repeat in range(n_repeats)
+                for k_index, n_components, alpha in cells
+            ]
+            pending = [job for job in jobs if _job_key(job) not in completed]
+            for index, result in _iter_results(executor, _execute_fit_job, pending):
+                completed[_job_key(pending[index])] = result
+                if checkpoint_path is not None:
                     _write_checkpoint(checkpoint_path, fingerprint, completed, seeds)
 
-                # Rebuilt in job order rather than completion order, so a
-                # resumed or parallel sweep produces the same cv_results_
-                # ordering as a serial uninterrupted one.
-                for job, values in zip(
-                    wave, (completed[_job_key(job)] for job in wave), strict=True
-                ):
-                    for name in _RESULT_COLUMNS:
-                        rows[name].append(values[name])
-                    scores[(job.n_components, job.alpha)].append(float(values["score"]))  # type: ignore[arg-type]
-                    if not values["converged"]:
-                        unconverged.append((job.n_components, repeat))
+            # Result order and statistical pairing do not depend on when
+            # jobs finish, including after an interrupted sweep resumes.
+            for job in jobs:
+                values = completed[_job_key(job)]
+                for name in _RESULT_COLUMNS:
+                    rows[name].append(values[name])
+                scores[(job.n_components, job.alpha)].append(float(values["score"]))  # type: ignore[arg-type]
+                if not values["converged"]:
+                    unconverged.append((job.n_components, job.repeat))
         finally:
             if staging is not None:
                 staging.cleanup()

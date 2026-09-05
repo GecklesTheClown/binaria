@@ -23,8 +23,9 @@ runs unchanged in-process (where ``current_device()`` is ``None`` and the
 caller's own device setting applies) and in a worker.
 """
 
-from collections.abc import Callable, Sequence
-from concurrent.futures import ProcessPoolExecutor
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from itertools import islice
 from multiprocessing import get_context
 from typing import Protocol, TypeVar
 
@@ -211,6 +212,37 @@ class MultiGPUExecutor:
             return []
         return list(self._ensure_pool().map(fn, jobs, chunksize=1))
 
+    def _iter_completed(
+        self, fn: Callable[[Job], Result], jobs: Sequence[Job]
+    ) -> Iterator[tuple[int, Result]]:
+        """Stream identified results with a bounded queue of pending jobs."""
+        if not jobs:
+            return
+        pool = self._ensure_pool()
+        source = iter(enumerate(jobs))
+        pending = {
+            pool.submit(fn, job): index for index, job in islice(source, 2 * len(self.devices))
+        }
+        try:
+            while pending:
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                # Deliver successful work before raising a failure from the
+                # same batch, so the caller can checkpoint those results.
+                for future in sorted(done, key=lambda future: future.exception() is not None):
+                    index = pending.pop(future)
+                    yield index, future.result()
+                    next_job = next(source, None)
+                    if next_job is not None:
+                        next_index, job = next_job
+                        pending[pool.submit(fn, job)] = next_index
+        finally:
+            for future in pending:
+                future.cancel()
+            # The caller may remove staged input as soon as this iterator
+            # closes. Let already-running jobs finish using that input first.
+            if pending:
+                wait(pending)
+
     def shutdown(self) -> None:
         if self._pool is not None:
             self._pool.shutdown(wait=True)
@@ -224,3 +256,19 @@ class MultiGPUExecutor:
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}(devices={self.devices!r})"
+
+
+def _iter_results(
+    executor: Executor, fn: Callable[[Job], Result], jobs: Sequence[Job]
+) -> Iterator[tuple[int, Result]]:
+    """Use built-in streaming without changing third-party Executor.map."""
+    if isinstance(executor, MultiGPUExecutor):
+        yield from executor._iter_completed(fn, jobs)
+    elif type(executor) is SerialExecutor:
+        for index, job in enumerate(jobs):
+            yield index, fn(job)
+    else:
+        results = executor.map(fn, jobs)
+        if len(results) != len(jobs):
+            raise ValueError("Executor.map must return one result per job")
+        yield from enumerate(results)

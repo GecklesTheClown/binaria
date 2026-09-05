@@ -132,6 +132,12 @@ before fitting, including when `random_state=None`. Resuming therefore preserves
 the original experiment. Older checkpoints without a seed schedule can only be
 resumed when they used an explicit `random_state`.
 
+Built-in executors save each completed fit immediately. Parallel workers can
+start the next repeat without waiting for every fit in the previous repeat;
+the final results retain their deterministic repeat-and-candidate order.
+Custom executors implementing only `map` remain supported and checkpoint their
+results after that call returns.
+
 ## Documentation
 
 NumPy input uses the CPU unless `device` is set. A PyTorch tensor stays on

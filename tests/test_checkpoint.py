@@ -236,3 +236,30 @@ def test_legacy_unseeded_checkpoint_is_rejected(tmp_path: Path) -> None:
     torch.save(state, path)
     with pytest.raises(ValueError, match="no saved seed schedule"):
         _run(data, checkpoint=path, random_state=None)
+
+
+def test_interruption_keeps_every_completed_fit_within_a_repeat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import binaria.selection as selection
+
+    path = tmp_path / "mid-repeat.pt"
+    original = selection._execute_fit_job
+    calls = 0
+
+    def interrupt_third(job):
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise RuntimeError("interrupted mid-repeat")
+        return original(job)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(selection, "_execute_fit_job", interrupt_third)
+        with pytest.raises(RuntimeError, match="mid-repeat"):
+            _run(_binary(), checkpoint=path)
+    state = torch.load(path, weights_only=False)
+    assert len(state["rows"]) == 2
+    resumed = _run(_binary(), checkpoint=path)
+    uninterrupted = _run(_binary())
+    assert np.array_equal(resumed.cv_results_["score"], uninterrupted.cv_results_["score"])
