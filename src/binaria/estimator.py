@@ -16,8 +16,6 @@ from binaria._optim import (
     GradientPath,
     OptimizerName,
     StoppingRule,
-    _ConvergenceMonitor,
-    make_optimizer,
 )
 from binaria._optim import fit as _fit_core
 from binaria.callbacks import Callback, History
@@ -341,17 +339,8 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
         return self
 
     def _fit_beta_only(self, data: torch.Tensor) -> torch.Tensor:
-        # Shared by transform() and score(): fit a fresh beta for `data`
-        # under FROZEN components_ (energy). Deliberately not _optim.fit()
-        # -- its analytic gradient path assigns .grad directly to both
-        # beta AND energy, bypassing requires_grad entirely, which would
-        # silently update the "frozen" energy. Autograd-only, optimizing
-        # over [beta] alone, so energy genuinely cannot move here.
-        #
-        # Reuse the outer fit's optimizer budget because there is no
-        # separate transform/score budget. score(x) refits beta from zero
-        # with energy fixed, so it need not equal log_likelihood_ from the
-        # joint fit.
+        # Infer fresh beta from zero with the original budget and frozen
+        # energy. Keep autograd and objective stopping for compatibility.
         n_samples = data.shape[0]
         frozen_energy = self._core.energy.detach().clone()
         new_core = Core(
@@ -362,41 +351,18 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
             beta=torch.zeros(n_samples, self.n_components, dtype=self.dtype, device=data.device),
             energy=frozen_energy,
         )
-        new_core.energy.requires_grad_(False)
-
-        optimizer = make_optimizer([new_core.beta], name=self.optimizer, lr=self.learning_rate)
-        convergence = _ConvergenceMonitor(
+        _fit_core(
+            new_core,
+            data,
+            trainable="beta",
+            gradient="autograd",
+            max_iter=self.max_iter,
             tol=self.tol,
             patience=self.patience,
-            enabled=self.alpha > 0.0,
+            lr=self.learning_rate,
+            optimizer=self.optimizer,
+            alpha=self.alpha,
         )
-        for _ in range(self.max_iter):
-            optimizer.zero_grad()
-            # Penalized on the same terms as fit(), so a transform against a
-            # regularized model isn't itself unregularized -- otherwise beta
-            # for new samples could blow up against a components_ matrix that
-            # was fit with shrinkage. Only beta moves here, so energy's
-            # contribution to the penalty is a constant and drops out of the
-            # gradient; it is still included in the value so the convergence
-            # check matches the quantity being maximized (see _optim.fit).
-            objective = new_core.log_likelihood(data) - self.alpha * new_core.l2_penalty()
-            objective.backward()  # type: ignore[no-untyped-call]  # torch stubs don't type backward
-            optimizer.step()
-
-            # Test the parameters that will actually be returned, not the
-            # stale objective tensor that produced this iteration's update.
-            with torch.no_grad():
-                current_objective = (
-                    new_core.log_likelihood(data) - self.alpha * new_core.l2_penalty()
-                ).item()
-            if not math.isfinite(current_objective):
-                raise FloatingPointError(
-                    "Nonfinite objective during beta inference; "
-                    f"optimizer={self.optimizer!r}, learning_rate={self.learning_rate}, "
-                    f"alpha={self.alpha}. Try a smaller learning rate or float64."
-                )
-            if convergence.update(current_objective):
-                break
 
         return new_core.beta.detach()
 

@@ -81,13 +81,22 @@ def fit(
     callbacks: Sequence[Callback] = (),
     mask: torch.Tensor | None = None,
     alpha: float = 0.0,
+    trainable: Literal["joint", "beta"] = "joint",
 ) -> FitResult:
+    """Fit joint factors or infer beta with energy explicitly frozen."""
     if stopping_rule not in ("objective", "energy_gradient"):
         raise ValueError(f"Unknown stopping rule: {stopping_rule!r}")
+    if trainable not in ("joint", "beta"):
+        raise ValueError(f"Unknown trainable factors: {trainable!r}")
+    if trainable == "beta" and stopping_rule != "objective":
+        raise ValueError("Beta-only inference requires objective stopping")
+    core.beta.requires_grad_(True)
+    core.energy.requires_grad_(trainable == "joint")
 
     # maximize=True: ascend log_likelihood() directly, no manual negation --
     # see _core.py's module docstring for the sign convention this relies on.
-    torch_optimizer = make_optimizer(core.parameters(), name=optimizer, lr=lr)
+    parameters = (core.beta, core.energy) if trainable == "joint" else (core.beta,)
+    torch_optimizer = make_optimizer(parameters, name=optimizer, lr=lr)
 
     # A pre-built scheduler instance isn't a usable parameter here: an
     # LRScheduler must be constructed bound to a specific optimizer
@@ -125,7 +134,8 @@ def fit(
             if stopping_rule == "energy_gradient":
                 objective_grad_energy = grad_energy.detach()
             core.beta.grad = grad_beta
-            core.energy.grad = grad_energy
+            if trainable == "joint":
+                core.energy.grad = grad_energy
         elif gradient == "autograd":
             torch_optimizer.zero_grad()
             penalty_tensor = core.l2_penalty()
@@ -153,10 +163,21 @@ def fit(
         with torch.no_grad():
             if measure_objective:
                 # One device-to-host transfer for both scalar measurements.
-                current_ll, penalty = torch.stack(
-                    (core.log_likelihood(data, mask=mask), core.l2_penalty())
-                ).tolist()
-                current_objective = current_ll - alpha * penalty
+                likelihood_tensor = core.log_likelihood(data, mask=mask)
+                penalty_tensor = core.l2_penalty()
+                if trainable == "beta":
+                    # Preserve inference's existing dtype-level subtraction,
+                    # which can differ from host float arithmetic in float32.
+                    current_ll, penalty, current_objective = torch.stack(
+                        (
+                            likelihood_tensor,
+                            penalty_tensor,
+                            likelihood_tensor - alpha * penalty_tensor,
+                        )
+                    ).tolist()
+                else:
+                    current_ll, penalty = torch.stack((likelihood_tensor, penalty_tensor)).tolist()
+                    current_objective = current_ll - alpha * penalty
                 finite = math.isfinite(current_objective)
             else:
                 finite = bool(torch.isfinite(core.beta).all() & torch.isfinite(core.energy).all())
