@@ -142,47 +142,64 @@ def fit(
         if scheduler is not None:
             scheduler.step()
 
-        # Measure the parameters that callbacks and checkpoints receive,
-        # after the update rather than the stale pre-step state.
+        # Objective convergence and callbacks need post-update measurements.
+        # Unpenalized sweeps without callbacks only need a final likelihood.
+        measure_objective = (
+            bool(callbacks)
+            or (stopping_rule == "objective" and convergence.enabled)
+            or n_iter == max_iter
+        )
+        current_ll = penalty = current_objective = 0.0
         with torch.no_grad():
-            current_ll = core.log_likelihood(data, mask=mask).item()
-            penalty = core.l2_penalty().item() if alpha or callbacks else 0.0
-        current_objective = current_ll - alpha * penalty
-        if not math.isfinite(current_objective):
+            if measure_objective:
+                # One device-to-host transfer for both scalar measurements.
+                current_ll, penalty = torch.stack(
+                    (core.log_likelihood(data, mask=mask), core.l2_penalty())
+                ).tolist()
+                current_objective = current_ll - alpha * penalty
+                finite = math.isfinite(current_objective)
+            else:
+                finite = bool(torch.isfinite(core.beta).all() & torch.isfinite(core.energy).all())
+        if not finite:
             raise FloatingPointError(
-                f"Nonfinite objective at iteration {n_iter}; "
+                f"Nonfinite objective or parameters at iteration {n_iter}; "
                 f"optimizer={optimizer!r}, learning_rate={lr}, alpha={alpha}. "
                 "Try a smaller learning rate or float64."
             )
 
-        if stopping_rule == "objective":
+        just_converged = False
+        if stopping_rule == "objective" and convergence.enabled:
             just_converged = convergence.update(current_objective)
         elif stopping_rule == "energy_gradient":
             assert objective_grad_energy is not None
-            energy_norm = torch.linalg.vector_norm(core.energy).item()
-            statistic = (
-                torch.linalg.vector_norm(objective_grad_energy).item() / energy_norm
-                if energy_norm > 0.0
-                else float("inf")
-            )
-            if energy_norm > 0.0 and not math.isfinite(statistic):
+            with torch.no_grad():
+                energy_norm, gradient_norm = torch.stack(
+                    (core.energy.norm(), objective_grad_energy.norm())
+                ).tolist()
+            if not math.isfinite(energy_norm) or not math.isfinite(gradient_norm):
                 raise FloatingPointError(f"Nonfinite energy gradient at iteration {n_iter}")
+            statistic = gradient_norm / energy_norm if energy_norm > 0.0 else float("inf")
             just_converged = convergence.update_statistic(statistic)
         is_final = just_converged or n_iter == max_iter
-        state = IterationState(
-            iteration=n_iter,
-            log_likelihood=current_ll,
-            objective=current_objective,
-            l2_penalty=penalty,
-            elapsed_time=time.perf_counter() - started_at,
-            is_final=is_final,
-        )
-        for callback in callbacks:
-            callback.on_iteration(
-                state=state,
-                core=core,
-                optimizer=torch_optimizer,
+        if is_final and not measure_objective:
+            with torch.no_grad():
+                if not math.isfinite(core.log_likelihood(data, mask=mask).item()):
+                    raise FloatingPointError(f"Nonfinite final likelihood at iteration {n_iter}")
+        if callbacks:
+            state = IterationState(
+                iteration=n_iter,
+                log_likelihood=current_ll,
+                objective=current_objective,
+                l2_penalty=penalty,
+                elapsed_time=time.perf_counter() - started_at,
+                is_final=is_final,
             )
+            for callback in callbacks:
+                callback.on_iteration(
+                    state=state,
+                    core=core,
+                    optimizer=torch_optimizer,
+                )
 
         if just_converged:
             converged = True

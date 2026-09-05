@@ -244,3 +244,39 @@ def test_divergent_selection_identifies_the_failed_job() -> None:
             dtype=torch.float32,
             random_state=0,
         ).fit(_binary(40, 24))
+
+
+@pytest.mark.parametrize("stopping_rule", ["objective", "energy_gradient"])
+def test_unobserved_fit_matches_every_iteration_history(stopping_rule) -> None:
+    from binaria import History
+
+    data = _binary()
+    models = []
+    for callbacks in ([], [History()]):
+        core = Core(12, 8, 3, generator=torch.Generator().manual_seed(7))
+        result = fit(
+            core,
+            data,
+            alpha=0.0,
+            max_iter=20,
+            stopping_rule=stopping_rule,
+            patience=2,
+            tol=1e9,
+            callbacks=callbacks,
+        )
+        models.append((core, result))
+    assert torch.equal(models[0][0](), models[1][0]())
+    assert models[0][1].n_iter == models[1][1].n_iter
+    assert models[0][1].converged == models[1][1].converged
+
+
+def test_unobserved_unregularized_fit_still_rejects_divergence() -> None:
+    with pytest.raises(FloatingPointError, match="Nonfinite"):
+        fit(
+            Core(40, 24, 2, dtype=torch.float32),
+            _binary(40, 24).float(),
+            alpha=0.0,
+            max_iter=100,
+            optimizer="sgd",
+            lr=1e10,
+        )
