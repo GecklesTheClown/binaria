@@ -25,3 +25,4 @@ nav:
   - Home: index.md
   - Optimization diagnostics: diagnostics.md
   - Interpreting model selection: selecting-k.md
+  - Local performance measurements: performance.md

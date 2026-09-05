@@ -22,8 +22,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Issue and pull request templates, following conventions from scikit-learn,
   scvi-tools, and scanpy.
 - Optional JSON decision trails and per-fit timing for auditable model selection.
+- CUDA regression tests and reproducible CPU/CUDA performance microbenchmarks.
+- Fitted `n_features_in_` metadata for estimators and selectors, including loaded models.
 
 ### Changed
 
 - Restricted model-selection criteria to the three implemented names instead
   of exposing a criterion object that could not supply custom scoring logic.
+- Canonicalization uses reduced QR and a compact SVD instead of a dense product SVD.
+- Binary validation uses a linear predicate before dtype conversion.
+- Unobserved unregularized sweeps skip unused intermediate objective measurements.
+- Joint fitting and frozen-energy inference share an optimization loop; selection
+  scoring, worker jobs, and checkpoints have separate private modules.
+- Built-in executors stream completions and checkpoint each fit without repeat barriers.
+
+### Fixed
+
+- Checkpoint resume restores the full seed schedule, including unseeded sweeps.
+  Legacy unseeded checkpoints without a schedule are rejected.
+- Nonfinite fits and selection scores raise `FloatingPointError` instead of
+  yielding a candidate with a NaN score.
+- Persistent workers retain only the current dataset in their cache.
+- Unregularized diagnostics report actual factor norms; model saves preserve
+  saturation histories.
+- Complex input is rejected before coercion, and dtype narrowing cannot make
+  invalid data appear binary.
+- Canonicalization supports overcomplete factors by padding excess components with zeros.

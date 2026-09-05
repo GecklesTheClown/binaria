@@ -62,8 +62,8 @@ small score differences, at additional compute cost.
 
 ## Current limitations
 
-- No recovery, accuracy, stability, or performance results are currently
-  reported.
+- No recovery, accuracy, or stability results are currently reported. Local
+  [implementation microbenchmarks](performance.md) measure execution overhead.
 - Optimizer convergence does not by itself validate the selected component
   count.
 - The leading candidate is chosen from the same scores used in the subsequent

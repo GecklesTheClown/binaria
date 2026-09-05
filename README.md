@@ -149,6 +149,9 @@ The documentation is in [`docs/`](docs/index.md) and can be built with:
 uv run mkdocs build --strict
 ```
 
+See [Local performance measurements](docs/performance.md) for CPU and CUDA
+microbenchmarks and instructions for repeating them on your hardware.
+
 ## Citing
 
 Please cite the [original SiGMoiD paper](https://doi.org/10.1371/journal.pcbi.1009275)
