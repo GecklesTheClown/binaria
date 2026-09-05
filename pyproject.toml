@@ -129,3 +129,21 @@ name = "core must not depend on the public estimator"
 type = "forbidden"
 source_modules = ["binaria._core"]
 forbidden_modules = ["binaria.estimator"]
+
+[[tool.importlinter.contracts]]
+name = "selection scoring must be independent of sweep execution"
+type = "forbidden"
+source_modules = ["binaria._selection_scoring"]
+forbidden_modules = [
+    "binaria.selection",
+    "binaria.estimator",
+    "binaria._selection_jobs",
+    "binaria._selection_checkpoint",
+    "binaria.executors",
+]
+
+[[tool.importlinter.contracts]]
+name = "fit jobs must not depend on public estimators"
+type = "forbidden"
+source_modules = ["binaria._optim", "binaria._selection_jobs"]
+forbidden_modules = ["binaria.estimator", "binaria.selection"]

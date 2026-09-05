@@ -10,7 +10,6 @@ criterion names; the fit strategy remains an internal detail.
 
 """
 
-import hashlib
 import importlib.metadata
 import json
 import math
@@ -19,146 +18,35 @@ import platform
 import tempfile
 import warnings
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import asdict
 from numbers import Integral, Real
 from pathlib import Path
-from typing import Literal
 
 import numpy as np
 import torch
-from scipy.stats import binomtest, false_discovery_control, ttest_1samp
 from sklearn.base import BaseEstimator
 
-from binaria._core import Core
 from binaria._optim import GradientPath, OptimizerName, StoppingRule
-from binaria._optim import fit as _fit_core
-from binaria.executors import Executor, SerialExecutor, _iter_results, current_device
+from binaria._selection_checkpoint import (
+    _data_digest,
+    _job_key,
+    _load_checkpoint,
+    _write_checkpoint,
+)
+from binaria._selection_jobs import _DATA_CACHE as _DATA_CACHE
+from binaria._selection_jobs import _execute_fit_job, _FitJob
+from binaria._selection_jobs import _resolve_data as _resolve_data
+from binaria._selection_scoring import _AIC as _AIC
+from binaria._selection_scoring import _BIC as _BIC
+from binaria._selection_scoring import _CRITERIA, _Criterion, _CriterionName, _separate
+from binaria._selection_scoring import _HELD_OUT_LL as _HELD_OUT_LL
+from binaria._selection_scoring import _best_index as _best_index
+from binaria._selection_scoring import aic as aic
+from binaria._selection_scoring import bic as bic
+from binaria._selection_scoring import make_block_mask as make_block_mask
+from binaria._selection_scoring import param_count as param_count
+from binaria.executors import Executor, SerialExecutor, _iter_results
 from binaria.validation import validate_binary_matrix
-
-
-def make_block_mask(
-    n_samples: int,
-    n_features: int,
-    *,
-    seed: int | None = None,
-    dtype: torch.dtype = torch.float64,
-    device: torch.device | str | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    Build a 2x2 block train/test partition of a binary matrix.
-
-    Rows are split into 2 groups and columns into 2 groups, forming a 2x2
-    grid of blocks; one block is held out as the test set and the other
-    three are visible for fitting.
-
-    A held-out block excludes entries in both directions at once. Its rows had their
-    ``beta_s`` fit only from the other column group, and its columns had
-    their ``energy_i`` fit only from the other row group.
-
-    Entry-level (rather than whole-row) holdout is what makes this work at
-    all: every sample keeps visible entries, so ``beta_s`` is still fit
-    normally for every row as part of the joint optimization, and no
-    out-of-sample ``transform``-style inference is needed.
-
-    Parameters
-    ----------
-    n_samples, n_features : int
-        Shape of the matrix to partition. Both must be >= 2 -- a 2x2 block
-        partition is undefined otherwise.
-    seed : int or None, default=None
-        Seed for the row/column group assignment. The same seed always
-        produces the same partition.
-    dtype : torch.dtype, default=torch.float64
-        Should match the dtype of the data being masked.
-    device : str, torch.device, or None, default=None
-
-    Returns
-    -------
-    train_mask, test_mask : Tensor of shape (n_samples, n_features)
-        Complementary 0/1 masks; ``train_mask + test_mask`` is all ones.
-        With even splits the test block is roughly a quarter of the matrix.
-    """
-    if n_samples < 2 or n_features < 2:
-        raise ValueError(
-            f"A 2x2 block partition needs at least 2 samples and 2 features, "
-            f"got {n_samples} and {n_features}"
-        )
-
-    rng = np.random.default_rng(seed)
-    # Always holding out the *first* block is not a loss of generality:
-    # the row/column group assignment is already a fresh random
-    # permutation, so block (0, 0) is a uniformly random block. Choosing
-    # among the four afterwards would just be re-randomising the same
-    # thing.
-    held_rows = torch.as_tensor(rng.permutation(n_samples)[: n_samples // 2].copy())
-    held_cols = torch.as_tensor(rng.permutation(n_features)[: n_features // 2].copy())
-
-    test_mask = torch.zeros(n_samples, n_features, dtype=dtype, device=device)
-    test_mask[held_rows[:, None], held_cols[None, :]] = 1.0
-    train_mask = 1.0 - test_mask
-    return train_mask, test_mask
-
-
-def param_count(n_samples: int, n_components: int, n_features: int) -> int:
-    """
-    Number of free parameters: ``s*k + k*i``.
-
-    This is the count used in the paper: every entry of ``beta`` (s x k)
-    plus every entry of ``energy`` (k x i). It does not adjust for the
-    ``GL(K)`` gauge freedom under which multiple factor pairs produce the
-    same predictions.
-    """
-    return n_samples * n_components + n_components * n_features
-
-
-def aic(log_likelihood: float, n_params: int) -> float:
-    """Akaike information criterion, ``2p - 2*LL``. Lower is better."""
-    return 2.0 * n_params - 2.0 * log_likelihood
-
-
-def bic(log_likelihood: float, n_params: int, n_observations: int) -> float:
-    """
-    Bayesian information criterion, ``p*ln(n) - 2*LL``. Lower is better.
-
-    ``n_observations`` is the number of *samples* (matrix rows), a
-    deliberate choice rather than a default: for a matrix factorization
-    there is a live argument for using the total number of binary entries
-    (``s*i``) instead, which would penalise complexity far more heavily.
-    Callers pass this explicitly so the choice stays visible.
-    """
-    return n_params * math.log(n_observations) - 2.0 * log_likelihood
-
-
-_CriterionName = Literal["held_out_ll", "aic", "bic"]
-
-
-@dataclass(frozen=True)
-class _Criterion:
-    """
-    A model-selection criterion, carrying its own direction and fit needs.
-
-    ``greater_is_better`` is an attribute of the criterion rather than a
-    lookup keyed by name elsewhere: a separate registry can be forgotten
-    when a criterion is added, and a criterion scored in the wrong
-    direction fails silently by selecting the *worst* model.
-
-    ``requires_masking`` exists because AIC/BIC and held-out log-likelihood
-    are not the same kind of object. AIC/BIC are pure post-hoc functions of
-    one full-data fit. Held-out log-likelihood needs a *masked* fit plus a
-    second evaluation on the complement -- it changes how the fit runs, not
-    just how the result is scored.
-    """
-
-    name: str
-    greater_is_better: bool
-    requires_masking: bool
-
-
-_AIC = _Criterion(name="aic", greater_is_better=False, requires_masking=False)
-_BIC = _Criterion(name="bic", greater_is_better=False, requires_masking=False)
-_HELD_OUT_LL = _Criterion(name="held_out_ll", greater_is_better=True, requires_masking=True)
-
-_CRITERIA = {c.name: c for c in (_AIC, _BIC, _HELD_OUT_LL)}
 
 # Provisional grid spanning the unpenalized and penalized objectives.
 DEFAULT_ALPHA_RANGE = (0.0, 0.03, 0.1, 0.3, 1.0, 3.0)
@@ -178,244 +66,6 @@ _RESULT_COLUMNS = (
     "n_iter",
     "fit_time",
 )
-
-
-def _best_index(scores: Sequence[float], *, greater_is_better: bool) -> int:
-    # The one place direction is applied. Callers go through here rather
-    # than re-deriving argmin/argmax, so a criterion is not ranked
-    # backwards at one call site while being right at another.
-    values = np.asarray(scores, dtype=float)
-    if not np.isfinite(values).all():
-        raise FloatingPointError("Cannot rank nonfinite selection scores")
-    return int(np.argmax(values) if greater_is_better else np.argmin(values))
-
-
-@dataclass(frozen=True)
-class _FitJob:
-    """
-    Everything one fit needs, in a form that survives pickling.
-
-    ``data`` is deliberately loose. In-process it is the tensor itself,
-    which costs nothing to pass. Across processes it is a *path*: the
-    matrix is written once and each worker loads and caches it, instead of
-    being pickled and shipped with all several hundred jobs.
-
-    The estimator is not carried. Its relevant settings are copied in as
-    plain fields, so a worker never has to reconstruct a
-    ``SiGMoiDSelector`` and the job stays cheap to serialise.
-    """
-
-    data: object
-    criterion: _Criterion
-    n_components: int
-    alpha: float
-    repeat: int
-    init_seed: int
-    partition_seed: int | None
-    device: torch.device | None
-    dtype: torch.dtype
-    max_iter: int
-    tol: float
-    patience: int
-    stopping_rule: StoppingRule
-    learning_rate: float
-    optimizer: OptimizerName
-    gradient: GradientPath
-
-
-# Keep only the current (path, device, dtype) in each worker. A persistent
-# pool may serve many sweeps whose temporary paths are all different.
-_DATA_CACHE: dict[tuple[str, str, str], torch.Tensor] = {}
-
-
-def _resolve_data(
-    handle: object, *, dtype: torch.dtype, device: torch.device | None
-) -> torch.Tensor:
-    if isinstance(handle, torch.Tensor):
-        return handle if device is None else handle.to(device)
-    key = (str(handle), str(device), str(dtype))
-    if key not in _DATA_CACHE:
-        _DATA_CACHE.clear()
-        # weights_only=True: this file was written by this package moments
-        # ago, but the flag costs nothing and keeps the habit right.
-        loaded = torch.load(str(handle), weights_only=True)
-        _DATA_CACHE[key] = loaded.to(dtype=dtype, device=device)
-    return _DATA_CACHE[key]
-
-
-def _data_digest(data: torch.Tensor) -> str:
-    values = data.detach().to(device="cpu").contiguous().numpy()
-    return hashlib.sha256(values.tobytes()).hexdigest()
-
-
-def _job_key(job: _FitJob) -> tuple[int, float, int]:
-    """Identity of a fit: which cell, which repeat. Nothing else varies."""
-    return (job.n_components, job.alpha, job.repeat)
-
-
-def _write_checkpoint(
-    path: Path,
-    fingerprint: dict[str, object],
-    completed: dict[tuple[int, float, int], dict[str, object]],
-    seeds: dict[str, object],
-) -> None:
-    """
-    Persist finished fits so an interrupted sweep can be resumed.
-
-    Written through a temporary file and then ``os.replace``, for the same
-    reason ``io.save`` does: a process killed mid-write must not leave a
-    corrupt checkpoint where a good one used to be. That failure would be
-    especially cruel here, since the whole point is surviving being killed.
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.parent / (path.name + ".tmp")
-    torch.save(
-        {"fingerprint": fingerprint, "rows": list(completed.items()), "seeds": seeds},
-        tmp_path,
-    )
-    os.replace(tmp_path, path)
-
-
-def _load_checkpoint(
-    path: Path, fingerprint: dict[str, object]
-) -> tuple[dict[tuple[int, float, int], dict[str, object]], dict[str, object] | None]:
-    """
-    Read a checkpoint, refusing it if the sweep it belongs to has changed.
-
-    The fingerprint check is the load-bearing part. Resuming is only sound
-    because a fit is a pure function of its inputs, so *every* input that
-    could change a result has to match: the grid, the criterion, the
-    seeding, the optimizer settings, and the data's shape and dtype.
-    Silently resuming across a changed setting would splice two different
-    experiments together and produce a ``cv_results_`` that never existed.
-
-    Refusing loudly is the right failure. The alternative -- ignoring a
-    stale checkpoint and refitting -- discards hours of compute just as
-    silently.
-    """
-    # weights_only=False: this reads a file this package wrote itself.
-    state = torch.load(path, weights_only=False)
-    stored = state["fingerprint"]
-    if stored != fingerprint:
-        differing = sorted(
-            key for key in set(stored) | set(fingerprint) if stored.get(key) != fingerprint.get(key)
-        )
-        raise ValueError(
-            f"Checkpoint at {path} was written for a different sweep; "
-            f"these settings differ: {differing}. Resuming would splice two "
-            f"experiments together. Delete the checkpoint to start over, or "
-            f"restore the original settings to continue."
-        )
-    seeds = state.get("seeds")
-    if seeds is None and fingerprint["random_state"] is None:
-        raise ValueError(
-            "This unseeded checkpoint has no saved seed schedule and cannot be resumed "
-            "reproducibly. Use a new checkpoint to start another sweep."
-        )
-    return dict(state["rows"]), seeds
-
-
-def _execute_fit_job(job: _FitJob) -> dict[str, object]:
-    """
-    Run one fit and return its ``cv_results_`` row.
-
-    Module-level and self-contained because it has to survive being
-    pickled and sent to a worker process: a bound method would drag the
-    whole estimator across, and a closure could not be pickled at all.
-    Everything the fit needs travels in the job.
-
-    The device is *asked for* rather than dictated. In a worker,
-    ``current_device()`` returns the card that worker pinned; in-process
-    it returns ``None`` and the selector's own ``device`` applies. That
-    keeps one code path for both, so the serial and parallel executors
-    cannot drift apart -- which is what makes their equivalence testable
-    rather than merely hoped for.
-    """
-    pinned = current_device()
-    device = torch.device(pinned) if pinned is not None else job.device
-    data = _resolve_data(job.data, dtype=job.dtype, device=device)
-    fit_device = data.device
-    criterion = job.criterion
-    n_components, alpha = job.n_components, job.alpha
-
-    n_samples, n_features = data.shape
-    train_mask: torch.Tensor | None = None
-    test_mask: torch.Tensor | None = None
-    if criterion.requires_masking:
-        assert job.partition_seed is not None
-        train_mask, test_mask = make_block_mask(
-            n_samples,
-            n_features,
-            seed=job.partition_seed,
-            dtype=job.dtype,
-            device=fit_device,
-        )
-
-    generator = torch.Generator(device=fit_device).manual_seed(job.init_seed)
-    core = Core(
-        n_samples=n_samples,
-        n_features=n_features,
-        n_components=n_components,
-        dtype=job.dtype,
-        device=fit_device,
-        generator=generator,
-    )
-
-    try:
-        result = _fit_core(
-            core,
-            data,
-            mask=train_mask,
-            max_iter=job.max_iter,
-            tol=job.tol,
-            patience=job.patience,
-            stopping_rule=job.stopping_rule,
-            lr=job.learning_rate,
-            optimizer=job.optimizer,
-            gradient=job.gradient,
-            alpha=alpha,
-        )
-
-        with torch.no_grad():
-            if criterion.requires_masking:
-                # Fit LL is on the training mask; the score is the
-                # complement. make_block_mask holds out exactly
-                # (S//2)*(N//2) entries for a given shape, so this sum is
-                # comparable across repeats without normalising.
-                log_likelihood = core.log_likelihood(data, mask=train_mask).item()
-                score = core.log_likelihood(data, mask=test_mask).item()
-                n_params: int | None = None
-            else:
-                log_likelihood = core.log_likelihood(data).item()
-                n_params = param_count(n_samples, n_components, n_features)
-                score = (
-                    aic(log_likelihood, n_params)
-                    if criterion.name == "aic"
-                    else bic(log_likelihood, n_params, n_samples)
-                )
-        if not math.isfinite(score) or not math.isfinite(log_likelihood):
-            raise FloatingPointError("Nonfinite selection score or training likelihood")
-    except FloatingPointError as exc:
-        raise FloatingPointError(
-            f"Fit failed for k={job.n_components}, alpha={job.alpha}, repeat={job.repeat}, "
-            f"init_seed={job.init_seed}, partition_seed={job.partition_seed}: {exc}"
-        ) from exc
-
-    return {
-        "n_components": n_components,
-        "alpha": alpha,
-        "criterion": criterion.name,
-        "repeat": job.repeat,
-        "init_seed": job.init_seed,
-        "partition_seed": job.partition_seed,
-        "score": score,
-        "greater_is_better": criterion.greater_is_better,
-        "log_likelihood": log_likelihood,
-        "n_params": n_params,
-        "converged": result.converged,
-        "n_iter": result.n_iter,
-        "fit_time": result.fit_time,
-    }
 
 
 class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
@@ -645,94 +295,7 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
         tuple[int, float],
         list[dict[str, object]],
     ]:
-        """
-        Is the leading cell distinguishable from the others?
-
-        Returns ``(resolved, survivors, leader, comparisons)``.
-
-        Partitions are shared across cells (common random numbers), so each
-        repeat is a head-to-head match on identical data and the comparison
-        reduces to a one-sample test on the paired advantage of the leader.
-
-        - ``"t"`` (default): a one-sided paired t-test, which assumes the
-          paired differences are roughly normal.
-        - ``"sign"``: counts how many repeats the leader won.
-
-        p-values are Benjamini-Hochberg corrected across the comparison set,
-        controlling the false discovery rate rather than the family-wise
-        error rate.
-
-        The leader is chosen from the same scores used in these tests, so
-        the returned p-values do not account for that selection step.
-        """
-        cells = list(scores)
-        if any(not np.isfinite(values).all() for values in scores.values()):
-            raise FloatingPointError("Cannot rank nonfinite selection scores")
-        medians = [float(np.median(scores[cell])) for cell in cells]
-        leader_index = _best_index(medians, greater_is_better=criterion.greater_is_better)
-        leader = cells[leader_index]
-        leader_scores = scores[leader]
-        n_repeats = len(leader_scores)
-
-        pvalues: list[float] = []
-        challengers: list[tuple[int, float]] = []
-        comparisons: list[dict[str, object]] = []
-        for index, cell in enumerate(cells):
-            if index == leader_index:
-                continue
-            # "Advantage" is always oriented so that positive favours the
-            # leader, whichever direction the criterion runs.
-            advantage = np.asarray(
-                [
-                    (a - b) if criterion.greater_is_better else (b - a)
-                    for a, b in zip(leader_scores, scores[cell], strict=True)
-                ]
-            )
-            if self.test == "sign":
-                wins = int((advantage > 0.0).sum())
-                pvalue = float(binomtest(wins, n_repeats, 0.5, alternative="greater").pvalue)
-                statistic: float | int | None = wins
-            elif self.test == "t":
-                if float(advantage.std(ddof=1)) == 0.0:
-                    # Identical every repeat: a positive mean is certain
-                    # rather than undefined, a non-positive one is no
-                    # evidence at all. Without this the t-test returns nan,
-                    # which propagates into the BH step and raises.
-                    pvalue = 0.0 if float(advantage.mean()) > 0.0 else 1.0
-                    statistic = None
-                else:
-                    result = ttest_1samp(advantage, 0.0, alternative="greater")
-                    statistic = float(result.statistic)
-                    pvalue = float(result.pvalue)
-                    if not np.isfinite(pvalue):
-                        pvalue = 1.0
-            else:
-                raise ValueError(f"test must be 't' or 'sign', got {self.test!r}")
-            pvalues.append(pvalue)
-            challengers.append(cell)
-            comparisons.append(
-                {
-                    "challenger": {"n_components": int(cell[0]), "alpha": float(cell[1])},
-                    "mean_advantage": float(advantage.mean()),
-                    "median_advantage": float(np.median(advantage)),
-                    "wins": int((advantage > 0.0).sum()),
-                    "ties": int((advantage == 0.0).sum()),
-                    "statistic": statistic,
-                    "raw_pvalue": pvalue,
-                }
-            )
-
-        if not pvalues:
-            return True, [leader], leader, comparisons
-
-        adjusted = false_discovery_control(np.asarray(pvalues), method="bh")
-        survivors = [leader]
-        for cell, value, comparison in zip(challengers, adjusted, comparisons, strict=True):
-            comparison["adjusted_pvalue"] = float(value)
-            comparison["leader_not_significantly_better"] = bool(value > self.fdr)
-            if value > self.fdr:
-                survivors.append(cell)
-        return len(survivors) == 1, survivors, leader, comparisons
+        return _separate(scores, criterion, test=self.test, fdr=self.fdr)
 
     def fit(self, x: object, y: object = None) -> "SiGMoiDSelector":
         """
@@ -824,7 +387,9 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
             "dtype": str(self.dtype),
             "device": str(data.device),
             "shape": tuple(data.shape),
-            "data_digest": _data_digest(data),
+            "data_digest": _data_digest(data)
+            if self.checkpoint is not None or self.audit
+            else None,
         }
         checkpoint_path = Path(self.checkpoint) if self.checkpoint is not None else None
         completed: dict[tuple[int, float, int], dict[str, object]] = {}
@@ -878,7 +443,7 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
             ]
             pending = [job for job in jobs if _job_key(job) not in completed]
             for index, result in _iter_results(executor, _execute_fit_job, pending):
-                completed[_job_key(pending[index])] = result
+                completed[_job_key(pending[index])] = asdict(result)
                 if checkpoint_path is not None:
                     _write_checkpoint(checkpoint_path, fingerprint, completed, seeds)
 
