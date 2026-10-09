@@ -1,4 +1,4 @@
-"""Selection criteria and paired comparisons, independent of sweep execution."""
+"""Selection criteria and score ranking, independent of sweep execution."""
 
 import math
 from collections.abc import Sequence
@@ -7,7 +7,6 @@ from typing import Literal
 
 import numpy as np
 import torch
-from scipy.stats import binomtest, false_discovery_control, ttest_1samp
 
 
 def make_block_mask(
@@ -145,103 +144,26 @@ def _best_index(scores: Sequence[float], *, greater_is_better: bool) -> int:
     return int(np.argmax(values) if greater_is_better else np.argmin(values))
 
 
-def _separate(
+def _select_by_score(
     scores: dict[tuple[int, float], list[float]],
     criterion: _Criterion,
-    *,
-    test: str,
-    fdr: float,
-) -> tuple[
-    bool,
-    list[tuple[int, float]],
-    tuple[int, float],
-    list[dict[str, object]],
-]:
+) -> tuple[tuple[int, float], list[tuple[int, float]], float]:
     """
-    Is the leading cell distinguishable from the others?
-
-    Returns ``(resolved, survivors, leader, comparisons)``.
-
-    Partitions are shared across cells (common random numbers), so each
-    repeat is a head-to-head match on identical data and the comparison
-    reduces to a one-sample test on the paired advantage of the leader.
-
-    - ``"t"`` (default): a one-sided paired t-test, which assumes the
-      paired differences are roughly normal.
-    - ``"sign"``: counts how many repeats the leader won.
-
-    p-values are Benjamini-Hochberg corrected across the comparison set,
-    controlling the false discovery rate rather than the family-wise
-    error rate.
-
-    The leader is chosen from the same scores used in these tests, so
-    the returned p-values do not account for that selection step.
+    Rank by mean score; for held-out likelihood retain cells within one
+    population standard deviation of the leading cell's repeated scores.
+    Information criteria retain only cells with the best mean score.
     """
     cells = list(scores)
     if any(not np.isfinite(values).all() for values in scores.values()):
         raise FloatingPointError("Cannot rank nonfinite selection scores")
-    medians = [float(np.median(scores[cell])) for cell in cells]
-    leader_index = _best_index(medians, greater_is_better=criterion.greater_is_better)
+    means = [float(np.mean(scores[cell])) for cell in cells]
+    leader_index = _best_index(means, greater_is_better=criterion.greater_is_better)
     leader = cells[leader_index]
-    leader_scores = scores[leader]
-    n_repeats = len(leader_scores)
-
-    pvalues: list[float] = []
-    challengers: list[tuple[int, float]] = []
-    comparisons: list[dict[str, object]] = []
-    for index, cell in enumerate(cells):
-        if index == leader_index:
-            continue
-        # "Advantage" is always oriented so that positive favours the
-        # leader, whichever direction the criterion runs.
-        advantage = np.asarray(
-            [
-                (a - b) if criterion.greater_is_better else (b - a)
-                for a, b in zip(leader_scores, scores[cell], strict=True)
-            ]
-        )
-        if test == "sign":
-            wins = int((advantage > 0.0).sum())
-            pvalue = float(binomtest(wins, n_repeats, 0.5, alternative="greater").pvalue)
-            statistic: float | int | None = wins
-        elif test == "t":
-            if float(advantage.std(ddof=1)) == 0.0:
-                # Identical every repeat: a positive mean is certain
-                # rather than undefined, a non-positive one is no
-                # evidence at all. Without this the t-test returns nan,
-                # which propagates into the BH step and raises.
-                pvalue = 0.0 if float(advantage.mean()) > 0.0 else 1.0
-                statistic = None
-            else:
-                result = ttest_1samp(advantage, 0.0, alternative="greater")
-                statistic = float(result.statistic)
-                pvalue = float(result.pvalue)
-                if not np.isfinite(pvalue):
-                    pvalue = 1.0
-        else:
-            raise ValueError(f"test must be 't' or 'sign', got {test!r}")
-        pvalues.append(pvalue)
-        challengers.append(cell)
-        comparisons.append(
-            {
-                "challenger": {"n_components": int(cell[0]), "alpha": float(cell[1])},
-                "mean_advantage": float(advantage.mean()),
-                "median_advantage": float(np.median(advantage)),
-                "wins": int((advantage > 0.0).sum()),
-                "ties": int((advantage == 0.0).sum()),
-                "statistic": statistic,
-                "raw_pvalue": pvalue,
-            }
-        )
-
-    if not pvalues:
-        return True, [leader], leader, comparisons
-
-    adjusted = false_discovery_control(np.asarray(pvalues), method="bh")
-    survivors = [leader]
-    for cell, value, comparison in zip(challengers, adjusted, comparisons, strict=True):
-        comparison["adjusted_pvalue"] = float(value)
-        comparison["leader_not_significantly_better"] = bool(value > fdr)
-        if value > fdr:
-            survivors.append(cell)
-    return len(survivors) == 1, survivors, leader, comparisons
+    spread = float(np.std(scores[leader])) if criterion.requires_masking else 0.0
+    threshold = means[leader_index] + (-spread if criterion.greater_is_better else spread)
+    eligible = [
+        cell
+        for cell, mean in zip(cells, means, strict=True)
+        if (mean >= threshold if criterion.greater_is_better else mean <= threshold)
+    ]
+    return leader, eligible, threshold

@@ -1,3 +1,5 @@
+"""Coerce binary inputs and fitted outputs at the estimator boundary."""
+
 from typing import Literal
 
 import numpy as np
@@ -29,6 +31,7 @@ def validate_binary_matrix(
     dtype: torch.dtype = torch.float64,
     device: torch.device | str | None = None,
 ) -> torch.Tensor:
+    """Validate a binary sample matrix and move it to the requested dtype/device."""
     # Coercion order: torch tensors pass through as-is; pandas and
     # scipy.sparse get their own branch (checked before the numpy fallback,
     # since np.asarray on a sparse matrix silently produces a 0-d object
@@ -96,6 +99,7 @@ def validate_binary_matrix(
 def to_output(
     tensor: torch.Tensor, *, output: Literal["numpy", "torch"] = "numpy"
 ) -> np.ndarray | torch.Tensor:
+    """Return a detached tensor or NumPy array for the public API."""
     # output="numpy" forces .cpu() -- mandatory, numpy can't represent GPU
     # memory. output="torch" leaves the tensor on whatever device it's
     # already on: a CUDA tensor only exists here at all if the caller

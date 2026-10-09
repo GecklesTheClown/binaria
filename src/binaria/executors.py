@@ -67,6 +67,7 @@ class SerialExecutor:
     """
 
     def map(self, fn: Callable[[Job], Result], jobs: Sequence[Job]) -> list[Result]:
+        """Apply ``fn`` to jobs in the calling process."""
         return [fn(job) for job in jobs]
 
     def __enter__(self) -> "SerialExecutor":
@@ -208,6 +209,7 @@ class MultiGPUExecutor:
         return self._pool
 
     def map(self, fn: Callable[[Job], Result], jobs: Sequence[Job]) -> list[Result]:
+        """Run jobs across devices and return results in job order."""
         if not jobs:
             return []
         return list(self._ensure_pool().map(fn, jobs, chunksize=1))
@@ -244,6 +246,7 @@ class MultiGPUExecutor:
                 wait(pending)
 
     def shutdown(self) -> None:
+        """Wait for the worker pool to stop and release it."""
         if self._pool is not None:
             self._pool.shutdown(wait=True)
             self._pool = None

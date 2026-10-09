@@ -1,3 +1,5 @@
+"""Save and load fitted SiGMoiD estimators."""
+
 import importlib.metadata
 import os
 from dataclasses import asdict

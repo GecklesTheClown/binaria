@@ -23,6 +23,8 @@ from binaria.validation import validate_binary_matrix
 
 
 def milliseconds(fn: Callable[[], object], *, device: str, repeats: int = 5) -> float:
+    """Measure the median runtime of a callable in milliseconds."""
+
     def sync() -> None:
         if device.startswith("cuda"):
             torch.cuda.synchronize(device)
@@ -40,6 +42,7 @@ def milliseconds(fn: Callable[[], object], *, device: str, repeats: int = 5) -> 
 
 
 def fit_once(data: torch.Tensor, *, observed: bool) -> object:
+    """Fit one model with or without an observation mask."""
     core = Core(
         data.shape[0],
         data.shape[1],
@@ -54,6 +57,7 @@ def fit_once(data: torch.Tensor, *, observed: bool) -> object:
 
 
 def main() -> None:
+    """Run the performance benchmarks from the command line."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cuda", action="store_true")
     parser.add_argument("--threads", type=int, default=1)

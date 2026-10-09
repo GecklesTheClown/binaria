@@ -1,3 +1,5 @@
+"""Fit callbacks for history and resumable checkpoints."""
+
 import math
 import os
 from dataclasses import dataclass, field
@@ -22,14 +24,17 @@ class IterationState:
 
 
 class Callback(Protocol):
-    # Structural typing lets third-party loggers implement this directly.
+    """Receive fit updates; third-party loggers can implement this protocol."""
+
     def on_iteration(
         self,
         *,
         state: IterationState,
         core: Core,
         optimizer: torch.optim.Optimizer,
-    ) -> None: ...
+    ) -> None:
+        """Handle one completed optimizer iteration."""
+        ...
 
 
 @dataclass
@@ -84,6 +89,7 @@ class History:
         core: Core,
         optimizer: torch.optim.Optimizer,
     ) -> None:
+        """Record the requested measurements for this iteration."""
         del optimizer  # part of the Callback protocol, unused here
         if not (state.is_final or state.iteration % self.every == 0):
             return
@@ -107,8 +113,8 @@ class History:
                     fraction = saturated.count_nonzero().item() / saturated.numel()
                     self.saturation_fraction[threshold].append(fraction)
         if self.record_gradient_norm:
-            assert core.beta.grad is not None
-            assert core.energy.grad is not None
+            if core.beta.grad is None or core.energy.grad is None:
+                raise RuntimeError("Gradient recording requires both factor gradients")
             grad_norm_sq = core.beta.grad.pow(2).sum() + core.energy.grad.pow(2).sum()
             self.gradient_norm.append(torch.sqrt(grad_norm_sq).item())
 
@@ -148,6 +154,8 @@ def _format_threshold(value: float) -> str:
 
 @dataclass
 class Checkpoint:
+    """Save model and optimizer state every ``every`` iterations."""
+
     path: Path
     every: int = 1000
 
@@ -163,6 +171,7 @@ class Checkpoint:
         core: Core,
         optimizer: torch.optim.Optimizer,
     ) -> None:
+        """Write a checkpoint when the configured interval is reached."""
         if not (state.is_final or state.iteration % self.every == 0):
             return
         checkpoint_state = {
@@ -183,6 +192,7 @@ class Checkpoint:
 
 
 def load_checkpoint(path: Path, core: Core, optimizer: torch.optim.Optimizer) -> int:
+    """Restore a fit checkpoint and return its completed iteration count."""
     state = torch.load(path, weights_only=False)
     core.load_state_dict(state["model_state_dict"])
     optimizer.load_state_dict(state["optimizer_state_dict"])

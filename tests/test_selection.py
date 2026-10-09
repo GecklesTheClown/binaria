@@ -19,6 +19,7 @@ from binaria.selection import (
     SiGMoiDSelector,
     _best_index,
     _resolve_data,
+    _select_by_score,
     aic,
     bic,
     make_block_mask,
@@ -189,18 +190,13 @@ def test_selector_rejects_criterion_objects_instead_of_mis_scoring_them() -> Non
 
 @pytest.mark.parametrize("criterion", ["aic", "bic", "held_out_ll"])
 def test_selector_best_matches_its_criterion_direction(criterion: str) -> None:
-    # Pins direction per criterion against the actual selected value,
-    # rather than trusting that the flag is consulted correctly.
-    # Uses the sign test at its floor: with 5 repeats a unanimous result
-    # sits right at the significance boundary, so the run is very unlikely
-    # to separate and reports the ranking leader -- which is what the
-    # direction is being checked against.
+    # Pins direction per criterion against the score leader. Parsimony may
+    # select a different held-out cell inside the one-SD window.
     data = _synthetic_binary(60, 30, true_k=3).numpy()
     selector = SiGMoiDSelector(
         [2, 3, 5],
         alpha_range=(0.0,),
         criterion=criterion,
-        test="sign",
         n_repeats=5,
         max_iter=60,
         learning_rate=0.01,
@@ -210,15 +206,10 @@ def test_selector_best_matches_its_criterion_direction(criterion: str) -> None:
         warnings.simplefilter("ignore", UserWarning)
         selector.fit(data)
 
-    # Asserted on the RANKING leader, not on best_n_components_: when the
-    # test cannot separate, parsimony legitimately returns a smaller k than
-    # the ranking favours, which would mask a criterion scored backwards.
-    medians = selector.summary_["median_score"]
+    means = selector.summary_["mean_score"]
     components = selector.summary_["n_components"]
-    expected = components[
-        int(np.argmax(medians) if criterion == "held_out_ll" else np.argmin(medians))
-    ]
-    _, _, leader, _ = selector._separation(selector.scores_, selector._resolve_criterion())
+    expected = components[int(np.argmax(means) if criterion == "held_out_ll" else np.argmin(means))]
+    leader, _, _ = _select_by_score(selector.scores_, selector._resolve_criterion())
     assert leader[0] == expected
 
 
@@ -272,8 +263,10 @@ def test_audit_mode_records_and_saves_the_complete_decision(tmp_path: Path) -> N
     assert len(trail["summary"]) == 2
     assert trail["decision"]["selected"]["n_components"] == selector.best_n_components_
     assert trail["decision"]["selection_rule"] == selector.selection_rule_
-    assert trail["decision"]["comparisons"]
-    assert "adjusted_pvalue" in trail["decision"]["comparisons"][0]
+    assert trail["decision"]["ranking_basis"] == "mean_score"
+    assert trail["decision"]["threshold"] == selector.selection_threshold_
+    assert trail["decision"]["eligible_cells"]
+    assert "comparisons" not in trail["decision"]
     assert trail["convergence"]["total_fit_time"] > 0.0
 
     path = tmp_path / "nested" / "selection-audit.json"
@@ -331,9 +324,8 @@ def test_selector_rejects_unknown_criterion() -> None:
 
 def test_selector_recovers_true_rank_in_a_well_sampled_regime() -> None:
     # Adequately sampled (~25 observations per parameter at the true k).
-    # In an under-sampled regime this does NOT hold -- unregularized
-    # separation dominates and the selected k becomes an artifact of the
-    # training budget instead (see the release plan's 6.1.2).
+    # In an under-sampled regime this does NOT hold -- unregularized fits
+    # can make the selected k an artifact of the training budget.
     data = _synthetic_binary(400, 200, true_k=4).numpy()
     selector = SiGMoiDSelector(
         [2, 3, 4, 6, 8],
@@ -372,6 +364,19 @@ def test_selector_sweeps_joint_k_alpha_grid() -> None:
     assert len(selector.summary_["n_components"]) == 4  # one row per cell
     assert selector.best_alpha_ in (0.0, 0.1)
     assert selector.best_n_components_ in (2, 3)
+    means = selector.summary_["mean_score"]
+    leader = int(np.argmax(means))
+    eligible = np.flatnonzero(means >= means[leader] - selector.summary_["std_score"][leader])
+    chosen = min(
+        eligible,
+        key=lambda i: (selector.summary_["n_components"][i], -selector.summary_["alpha"][i]),
+    )
+    assert selector.best_n_components_ == selector.summary_["n_components"][chosen]
+    assert selector.best_alpha_ == selector.summary_["alpha"][chosen]
+    assert selector.best_score_ == pytest.approx(means[chosen])
+    assert selector.selection_threshold_ == pytest.approx(
+        means[leader] - selector.summary_["std_score"][leader]
+    )
 
 
 def test_selector_warns_when_alpha_combined_with_information_criterion() -> None:
@@ -438,11 +443,11 @@ def test_alpha_rescues_selection_in_the_under_sampled_regime() -> None:
     assert selected[1.0] > selected[0.0]
 
 
-# --- paired partitions (common random numbers) ---------------------------
+# --- shared partitions (common random numbers) ---------------------------
 
 
 def test_partitions_are_shared_across_k_and_alpha_within_a_repeat() -> None:
-    # The pairing invariant. Every (k, alpha) cell at a given repeat index
+    # Every (k, alpha) cell at a given repeat index
     # must see the SAME partition, so that comparing two configurations is
     # not polluted by the accidental difficulty difference between two
     # independently drawn train/test splits.
@@ -503,57 +508,30 @@ def test_init_seeds_pair_across_alpha_but_differ_across_k() -> None:
     assert not (k2 & k3), "init seeds should differ across k"
 
 
-def test_separation_detects_a_clean_winner_and_a_genuine_tie() -> None:
-    # Tests the decision logic directly on constructed scores rather than
-    # hoping a real fit happens to tie. A previous version of this test used
-    # a duplicated candidate grid to force a tie; it did not force one (the
-    # alpha axis still separated) and instead surfaced a real bug -- see
-    # the deduplication in fit().
-    selector = SiGMoiDSelector(
-        [2, 3], n_repeats=5, alpha_range=(0.0,), criterion="held_out_ll", fdr=0.05
-    )
-
-    clean = {(2, 0.0): [1.0] * 6, (3, 0.0): [0.0] * 6}
-    resolved, tied, leader, comparisons = selector._separation(clean, _HELD_OUT_LL)
-    assert resolved is True
-    assert leader == (2, 0.0)
-    assert tied == [(2, 0.0)]
-    assert comparisons[0]["adjusted_pvalue"] == 0.0
-
-    # Alternating wins: 3 of 6, indistinguishable from a coin flip.
-    tie = {(2, 0.0): [1.0, 0.0] * 3, (3, 0.0): [0.0, 1.0] * 3}
-    resolved, tied, _, _ = selector._separation(tie, _HELD_OUT_LL)
-    assert resolved is False
-    assert len(tied) == 2
+def test_one_sd_rule_uses_mean_and_leaders_population_sd() -> None:
+    scores = {
+        (2, 0.0): [0.60, 0.60],
+        (3, 0.0): [0.85, 0.65],  # mean 0.75, SD 0.10
+        (4, 0.0): [0.70, 0.70],
+    }
+    leader, eligible, threshold = _select_by_score(scores, _HELD_OUT_LL)
+    assert leader == (3, 0.0)
+    assert threshold == pytest.approx(0.65)
+    assert eligible == [(3, 0.0), (4, 0.0)]
 
 
-def test_separation_respects_criterion_direction() -> None:
-    # For a minimized criterion the leader is the LOWEST scorer, and wins
-    # are counted the other way round.
-    selector = SiGMoiDSelector([2, 3], n_repeats=5, alpha_range=(0.0,), criterion="aic", fdr=0.05)
-    scores = {(2, 0.0): [100.0] * 6, (3, 0.0): [200.0] * 6}
-    resolved, _, leader, _ = selector._separation(scores, _AIC)
-    assert resolved is True
-    assert leader == (2, 0.0), "aic is minimized, so the lower score should lead"
+def test_legacy_information_criteria_use_best_mean_without_sd_window() -> None:
+    scores = {(2, 0.0): [100.0, 100.0], (3, 0.0): [90.0, 110.0], (4, 0.0): [95.0, 100.0]}
+    leader, eligible, threshold = _select_by_score(scores, _AIC)
+    assert leader == (4, 0.0)
+    assert eligible == [(4, 0.0)]
+    assert threshold == 97.5
 
 
 def test_parsimony_prefers_smallest_k_then_largest_alpha() -> None:
-    # Exact ties across a (k, alpha) grid, so nothing can separate and the
-    # tie-break rule is exercised deterministically.
-    selector = SiGMoiDSelector(
-        [2, 4],
-        alpha_range=(0.0, 1.0),
-        criterion="held_out_ll",
-        n_repeats=5,
-        max_iter=5,
-        random_state=0,
-    )
     identical = {cell: [0.5] * 5 for cell in [(2, 0.0), (2, 1.0), (4, 0.0), (4, 1.0)]}
-    resolved, tied, _, _ = selector._separation(identical, _HELD_OUT_LL)
-    assert resolved is False
-    assert len(tied) == 4
-
-    chosen = min(tied, key=lambda cell: (cell[0], -cell[1]))
+    _, eligible, _ = _select_by_score(identical, _HELD_OUT_LL)
+    chosen = min(eligible, key=lambda cell: (cell[0], -cell[1]))
     assert chosen == (2, 1.0), "smallest k, then largest alpha"
 
 
@@ -580,7 +558,6 @@ def test_rejects_a_bad_n_repeats_value() -> None:
         {"gradient": "wrong"},
         {"dtype": torch.int64},
         {"random_state": -1},
-        {"fdr": 0.0},
     ],
 )
 def test_selector_rejects_invalid_hyperparameters(kwargs: dict[str, object]) -> None:
@@ -596,12 +573,13 @@ def test_selector_rejects_invalid_hyperparameters(kwargs: dict[str, object]) -> 
         selector.fit(_synthetic_binary(20, 10, true_k=2).numpy())
 
 
-def test_selector_rejects_an_unknown_test() -> None:
-    selector = SiGMoiDSelector(
-        [2, 3], alpha_range=(0.0,), test="bogus", n_repeats=2, max_iter=10, random_state=0
-    )
-    with pytest.raises(ValueError, match="test must be"):
-        selector.fit(_synthetic_binary(20, 12, true_k=2).numpy())
+def test_held_out_requires_two_repeats_but_aic_allows_one() -> None:
+    data = _synthetic_binary(20, 12, true_k=2).numpy()
+    with pytest.raises(ValueError, match="at least 2"):
+        SiGMoiDSelector([2], alpha_range=(0.0,), n_repeats=1).fit(data)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        SiGMoiDSelector([2], criterion="aic", n_repeats=1, max_iter=2).fit(data)
 
 
 def test_energy_gradient_stopping_rule_supports_penalized_selector_cells() -> None:

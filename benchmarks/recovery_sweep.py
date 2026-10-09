@@ -81,6 +81,7 @@ def identifiable_rank(logits: torch.Tensor, seed: int = 0, tol: float = 0.002) -
 
 
 def main() -> None:
+    """Run the recovery sweep from the command line."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--full", action="store_true", help="the full grid (hours)")
     parser.add_argument("--trials", type=int, default=3)

@@ -134,7 +134,7 @@ def test_a_partial_checkpoint_completes_the_rest(tmp_path: Path) -> None:
         {"alpha_range": (0.0, 0.25)},
         {"learning_rate": 0.02},
         {"optimizer": "sgd", "learning_rate": 1e-4},
-        {"fdr": 0.1},
+        {"n_repeats": 4},
     ],
 )
 def test_resuming_across_a_changed_setting_refuses_loudly(changed: dict, tmp_path: Path) -> None:
@@ -155,14 +155,6 @@ def test_resuming_against_differently_shaped_data_refuses(tmp_path: Path) -> Non
     _run(_binary(40, 24), checkpoint=path)
     with pytest.raises(ValueError, match="different sweep"):
         _run(_binary(30, 24), checkpoint=path)
-
-
-def test_resuming_with_a_different_statistical_test_refuses(tmp_path: Path) -> None:
-    data = _binary()
-    path = tmp_path / "sweep.pt"
-    _run(data, checkpoint=path, n_repeats=5, test="t")
-    with pytest.raises(ValueError, match="different sweep"):
-        _run(data, checkpoint=path, n_repeats=5, test="sign")
 
 
 def test_resuming_against_different_data_of_the_same_shape_refuses(tmp_path: Path) -> None:

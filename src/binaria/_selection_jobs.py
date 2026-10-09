@@ -111,7 +111,8 @@ def _execute_fit_job(job: _FitJob) -> _FitResult:
     train_mask: torch.Tensor | None = None
     test_mask: torch.Tensor | None = None
     if criterion.requires_masking:
-        assert job.partition_seed is not None
+        if job.partition_seed is None:
+            raise ValueError("Held-out scoring requires a partition seed")
         train_mask, test_mask = make_block_mask(
             n_samples,
             n_features,
@@ -147,12 +148,12 @@ def _execute_fit_job(job: _FitJob) -> _FitResult:
 
         with torch.no_grad():
             if criterion.requires_masking:
-                # Fit LL is on the training mask; the score is the
-                # complement. make_block_mask holds out exactly
-                # (S//2)*(N//2) entries for a given shape, so this sum is
-                # comparable across repeats without normalising.
+                # Fit LL is on the training mask; the score is mean
+                # log-likelihood per held-out entry.
                 log_likelihood = core.log_likelihood(data, mask=train_mask).item()
-                score = core.log_likelihood(data, mask=test_mask).item()
+                score = core.log_likelihood(data, mask=test_mask).item() / (
+                    (n_samples // 2) * (n_features // 2)
+                )
                 n_params: int | None = None
             else:
                 log_likelihood = core.log_likelihood(data).item()

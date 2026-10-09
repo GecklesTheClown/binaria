@@ -78,6 +78,10 @@ select = [
     "UP",  # pyupgrade — flag syntax older than target-version
     "B",   # flake8-bugbear — common bug patterns
     "C4",  # flake8-comprehensions
+    "D100", # module docstrings
+    "D101", # class docstrings
+    "D102", # public method docstrings
+    "D103", # public function docstrings
     "RUF", # ruff-specific rules
 ]
 ignore = [
@@ -86,6 +90,7 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F401"]  # re-exports are meant to be unused within the module
+"tests/**" = ["D100", "D103"]  # test functions need no docstrings
 
 [tool.ruff.lint.isort]
 known-first-party = ["binaria"]

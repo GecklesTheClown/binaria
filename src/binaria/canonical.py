@@ -69,6 +69,7 @@ class CanonicalFactors:
 
     @property
     def n_components(self) -> int:
+        """Number of canonical components."""
         return int(self.beta.shape[1])
 
     def __repr__(self) -> str:

@@ -105,7 +105,7 @@ This changes only the stopping decision; choose the optimizer, learning rate,
 initialization, and iteration budget separately when comparing procedures.
 
 `best_n_components_` is always populated. Read it together with
-`selection_rule_`, `tied_n_components_`, and the convergence values in
+`selection_rule_`, `eligible_n_components_`, and the convergence values in
 `cv_results_`. See [Interpreting model selection](docs/selecting-k.md).
 
 ## Parallel sweeps

@@ -19,6 +19,7 @@ import tempfile
 import warnings
 from collections.abc import Sequence
 from dataclasses import asdict
+from itertools import product
 from numbers import Integral, Real
 from pathlib import Path
 
@@ -38,7 +39,7 @@ from binaria._selection_jobs import _execute_fit_job, _FitJob
 from binaria._selection_jobs import _resolve_data as _resolve_data
 from binaria._selection_scoring import _AIC as _AIC
 from binaria._selection_scoring import _BIC as _BIC
-from binaria._selection_scoring import _CRITERIA, _Criterion, _CriterionName, _separate
+from binaria._selection_scoring import _CRITERIA, _Criterion, _CriterionName, _select_by_score
 from binaria._selection_scoring import _HELD_OUT_LL as _HELD_OUT_LL
 from binaria._selection_scoring import _best_index as _best_index
 from binaria._selection_scoring import aic as aic
@@ -91,28 +92,12 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
         always used as given. The default grid is provisional and has not
         been established empirically.
     n_repeats : int, default=20
-        Repeats per cell. The comparison is performed once, after all
-        repeats finish.
-
-        Must be at least the floor for the chosen ``test``: 2 for ``"t"``
-        (enough for a variance estimate) and, for ``"sign"``, enough that
-        ``0.5**n_repeats`` clears ``fdr``. Below that no comparison could
-        reach significance regardless of the data, so ``fit`` raises rather
-        than running a sweep that cannot conclude anything.
+        Repeats per cell. Held-out selection requires at least two repeats
+        to measure score spread; AIC and BIC allow one.
 
         For ``held_out_ll`` each repeat draws a fresh 2x2 partition (shared
         across all cells) *and* fresh initializations; for AIC/BIC there is
         no partition, so repeats vary only the initialization.
-    test : {"t", "sign"}, default="t"
-        How the leader is compared with its rivals. Both use paired scores
-        from shared partitions.
-
-        - ``"t"``: one-sided paired t-test, Benjamini-Hochberg corrected
-          across rivals. Assumes the paired differences are roughly normal.
-        - ``"sign"``: one-sided sign test.
-    fdr : float, default=0.05
-        Target false discovery rate for the Benjamini-Hochberg correction
-        applied across the comparison set.
     max_iter : int, default=6000
         Maximum optimizer iterations for each fit. Check
         ``cv_results_["converged"]`` when interpreting the result.
@@ -140,8 +125,8 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
     audit : bool, default=False
         Build a self-contained, JSON-serializable decision record in
         ``audit_trail_``. It includes resolved settings, a data digest,
-        every fit and seed, aggregate scores, adjusted pairwise p-values,
-        convergence outcomes, and the final tie-break or separation rule.
+        every fit and seed, aggregate scores, the selection threshold,
+        convergence outcomes, and the final choice.
 
     Attributes
     ----------
@@ -159,26 +144,23 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
         atomic JSON record that can be inspected without this Python object.
     best_alpha_ : float
         The regularization strength in the winning cell.
-    resolved_ : bool
-        Whether the leading cell was statistically separated from every
-        other under the configured test. False means the reported
-        ``best_n_components_`` came from a tie-break.
-    tied_n_components_ : ndarray
-        Every k that was not distinguished from the leader by the
-        configured test.
-    selection_rule_ : {"separation", "parsimony"}
-        Which mechanism produced the answer. ``"separation"`` means the
-        leader passed the configured comparisons. ``"parsimony"`` means
-        the simplest tied cell was taken (smallest k, then largest alpha).
+    eligible_n_components_ : ndarray
+        Component counts within one standard deviation of the best mean
+        held-out score. For AIC/BIC, only exact best-mean ties are eligible.
+    selection_threshold_ : float
+        Best mean held-out score minus its population standard deviation;
+        for AIC/BIC, the best mean criterion score.
+    selection_rule_ : {"best_score", "parsimony"}
+        Whether the selected cell has the best mean score or was chosen from
+        the eligible set by smallest k, then largest alpha.
     n_repeats_ : int
         Repeats actually run per cell.
     scores_ : dict
-        Per-cell score lists, keyed by ``(n_components, alpha)`` and
-        aligned by repeat -- the paired structure the comparison relies on.
+        Per-cell score lists, keyed by ``(n_components, alpha)``.
     best_n_components_ : int
-        Component count in the cell with the best median score across
-        repeats, after applying the configured tie-break.
+        Smallest eligible component count, with largest alpha breaking ties.
     best_score_ : float
+        Mean score of the selected cell.
 
     Notes
     -----
@@ -200,8 +182,6 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
         criterion: _CriterionName = "held_out_ll",
         alpha_range: Sequence[float] | None = None,
         n_repeats: int = 20,
-        test: str = "t",
-        fdr: float = 0.05,
         max_iter: int = 6000,
         tol: float = 1e-6,
         patience: int = 100,
@@ -221,8 +201,6 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
         self.criterion = criterion
         self.alpha_range = alpha_range
         self.n_repeats = n_repeats
-        self.test = test
-        self.fdr = fdr
         self.max_iter = max_iter
         self.tol = tol
         self.patience = patience
@@ -285,18 +263,6 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
                 stacklevel=3,
             )
 
-    def _separation(
-        self,
-        scores: dict[tuple[int, float], list[float]],
-        criterion: _Criterion,
-    ) -> tuple[
-        bool,
-        list[tuple[int, float]],
-        tuple[int, float],
-        list[dict[str, object]],
-    ]:
-        return _separate(scores, criterion, test=self.test, fdr=self.fdr)
-
     def fit(self, x: object, y: object = None) -> "SiGMoiDSelector":
         """
         Run the sweep.
@@ -317,14 +283,14 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
         components = list(dict.fromkeys(self.n_components_range))
         alphas = list(dict.fromkeys(self._resolve_alpha_range(criterion)))
         self._validate_hyperparameters(components, alphas)
-        n_repeats = self._validated_n_repeats()
+        n_repeats = self._validated_n_repeats(criterion)
         self._warn_if_penalized_information_criterion(criterion)
 
         device = torch.device(self.device) if self.device is not None else None
         data = validate_binary_matrix(x, dtype=self.dtype, device=device)
 
-        # Duplicates would collapse in the score dictionary and break pairing.
-        cells = [(index, k, a) for index, k in enumerate(components) for a in alphas]
+        # Duplicates would collapse in the score dictionary.
+        cells = [(index, k, a) for (index, k), a in product(enumerate(components), alphas)]
 
         seed_rng = np.random.default_rng(self.random_state)
         # Common random numbers. Partition seeds are drawn once per REPEAT
@@ -368,13 +334,11 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
         # changed setting resumes silently and corrupts the sweep, while a
         # spurious one only costs a refit.
         fingerprint: dict[str, object] = {
-            "result_schema_version": 4,
+            "result_schema_version": 5,
             "package_version": importlib.metadata.version("binaria"),
             "components": tuple(components),
             "alphas": tuple(alphas),
             "criterion": criterion.name,
-            "test": self.test,
-            "fdr": float(self.fdr),
             "n_repeats": n_repeats,
             "random_state": self.random_state,
             "max_iter": self.max_iter,
@@ -438,8 +402,7 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
                     optimizer=self.optimizer,
                     gradient=self.gradient,
                 )
-                for repeat in range(n_repeats)
-                for k_index, n_components, alpha in cells
+                for repeat, (k_index, n_components, alpha) in product(range(n_repeats), cells)
             ]
             pending = [job for job in jobs if _job_key(job) not in completed]
             for index, result in _iter_results(executor, _execute_fit_job, pending):
@@ -447,8 +410,8 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
                 if checkpoint_path is not None:
                     _write_checkpoint(checkpoint_path, fingerprint, completed, seeds)
 
-            # Result order and statistical pairing do not depend on when
-            # jobs finish, including after an interrupted sweep resumes.
+            # Result order does not depend on when jobs finish, including
+            # after an interrupted sweep resumes.
             for job in jobs:
                 values = completed[_job_key(job)]
                 for name in _RESULT_COLUMNS:
@@ -479,35 +442,21 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
         self.n_repeats_ = n_repeats
         self.scores_ = scores
 
-        resolved, tied, leader, comparisons = self._separation(scores, criterion)
-        if resolved:
-            best_cell = leader
-            self.resolved_ = True
-            self.selection_rule_ = "separation"
-        else:
-            self.resolved_ = False
-            # Parsimony: among cells that could not be told apart, prefer
-            # the simplest -- smallest k first, then largest alpha (more
-            # shrinkage is a lower effective complexity). Surfaced via
-            # selection_rule_ and tied_n_components_ rather than folded
-            # silently into best_n_components_, because "these were
-            # indistinguishable and we broke the tie" is a materially
-            # different claim from "this one won".
-            best_cell = min(tied, key=lambda cell: (cell[0], -cell[1]))
-            self.selection_rule_ = "parsimony"
-
-        self.tied_n_components_ = np.asarray(sorted({k for k, _ in tied}))
+        leader, eligible, threshold = _select_by_score(scores, criterion)
+        best_cell = min(eligible, key=lambda cell: (cell[0], -cell[1]))
+        self.selection_rule_ = "best_score" if best_cell == leader else "parsimony"
+        self.selection_threshold_ = threshold
+        self.eligible_n_components_ = np.asarray(sorted({k for k, _ in eligible}))
         self.best_n_components_, self.best_alpha_ = int(best_cell[0]), float(best_cell[1])
-        self.best_score_ = float(np.median(scores[best_cell]))
+        self.best_score_ = float(np.mean(scores[best_cell]))
         self.n_features_in_ = data.shape[1]
         if self.audit:
             self.audit_trail_ = self._build_audit_trail(
                 fingerprint=fingerprint,
                 criterion=criterion,
                 rows=rows,
-                comparisons=comparisons,
                 leader=leader,
-                tied=tied,
+                eligible=eligible,
                 best_cell=best_cell,
             )
         return self
@@ -518,9 +467,8 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
         fingerprint: dict[str, object],
         criterion: _Criterion,
         rows: dict[str, list[object]],
-        comparisons: list[dict[str, object]],
         leader: tuple[int, float],
-        tied: list[tuple[int, float]],
+        eligible: list[tuple[int, float]],
         best_cell: tuple[int, float],
     ) -> dict[str, object]:
         fit_records = [
@@ -543,7 +491,7 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
             for key, value in fingerprint.items()
         }
         return {
-            "schema_version": 1,
+            "schema_version": 2,
             "package_version": importlib.metadata.version("binaria"),
             "environment": {
                 "python": platform.python_version(),
@@ -571,15 +519,14 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
             "fits": fit_records,
             "summary": summary_records,
             "decision": {
-                "ranking_basis": "median_score",
+                "ranking_basis": "mean_score",
+                "threshold": self.selection_threshold_,
                 "leader": {
                     "n_components": int(leader[0]),
                     "alpha": float(leader[1]),
                 },
-                "comparisons": comparisons,
-                "resolved": self.resolved_,
-                "tied_cells": [
-                    {"n_components": int(k), "alpha": float(alpha)} for k, alpha in tied
+                "eligible_cells": [
+                    {"n_components": int(k), "alpha": float(alpha)} for k, alpha in eligible
                 ],
                 "selection_rule": self.selection_rule_,
                 "selected": {
@@ -657,34 +604,16 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
             raise ValueError(
                 f"random_state must be a non-negative int or None, got {self.random_state!r}"
             )
-        if self.test not in ("t", "sign"):
-            raise ValueError(f"test must be 't' or 'sign', got {self.test!r}")
-        if not isinstance(self.fdr, Real) or not math.isfinite(self.fdr) or not 0 < self.fdr < 1:
-            raise ValueError(f"fdr must be between 0 and 1, got {self.fdr!r}")
         if not isinstance(self.audit, bool):
             raise ValueError(f"audit must be a bool, got {self.audit!r}")
 
-    def _validated_n_repeats(self) -> int:
-        """
-        Repeats to run, rejected up front if the test could never resolve.
-
-        The floor differs by test and is checked before any fitting, so a
-        budget too small to establish anything fails in milliseconds rather
-        than after the sweep. A sign test with R repeats has a p-value floor
-        of ``0.5**R`` even on a unanimous result, so it needs enough repeats
-        for that to clear ``fdr``; a t-test only needs a variance estimate.
-        """
+    def _validated_n_repeats(self, criterion: _Criterion) -> int:
+        """Require two held-out repeats to measure score spread."""
         if not isinstance(self.n_repeats, int) or isinstance(self.n_repeats, bool):
             raise ValueError(f"n_repeats must be an int, got {self.n_repeats!r}")
-        floor = 2
-        if self.test == "sign":
-            floor = math.ceil(math.log(self.fdr) / math.log(0.5))
+        floor = 2 if criterion.requires_masking else 1
         if self.n_repeats < floor:
-            raise ValueError(
-                f"n_repeats={self.n_repeats} is below the floor of {floor} for "
-                f"test={self.test!r} at fdr={self.fdr}: no comparison could reach "
-                f"significance regardless of the data."
-            )
+            raise ValueError(f"n_repeats must be at least {floor} for {criterion.name}")
         return int(self.n_repeats)
 
     def _summarise(self, criterion: _Criterion) -> dict[str, np.ndarray]:

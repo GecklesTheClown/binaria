@@ -19,7 +19,7 @@ Quick start
     # Choosing k
     selector = SiGMoiDSelector([2, 3, 4, 6, 8]).fit(x)
     selector.best_n_components_
-    selector.selection_rule_   # "separation" | "parsimony"
+    selector.selection_rule_   # "best_score" | "parsimony"
 
 The numerical defaults and selection behavior have not yet been evaluated
 experimentally. Inspect ``selection_rule_`` and the convergence values in

@@ -142,7 +142,8 @@ def fit(
             objective = core.log_likelihood(data, mask=mask) - alpha * penalty_tensor
             objective.backward()  # type: ignore[no-untyped-call]  # torch stubs don't type backward
             if stopping_rule == "energy_gradient":
-                assert core.energy.grad is not None
+                if core.energy.grad is None:
+                    raise RuntimeError("Autograd did not produce an energy gradient")
                 objective_grad_energy = core.energy.grad.detach()
         else:
             raise ValueError(f"Unknown gradient path: {gradient!r}")
@@ -192,7 +193,8 @@ def fit(
         if stopping_rule == "objective" and convergence.enabled:
             just_converged = convergence.update(current_objective)
         elif stopping_rule == "energy_gradient":
-            assert objective_grad_energy is not None
+            if objective_grad_energy is None:
+                raise RuntimeError("Energy-gradient stopping requires a gradient")
             with torch.no_grad():
                 energy_norm, gradient_norm = torch.stack(
                     (core.energy.norm(), objective_grad_energy.norm())

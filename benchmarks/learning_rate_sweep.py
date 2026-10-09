@@ -27,6 +27,7 @@ TOL = 1e-6
 def rank_k_binary(
     n_samples: int, n_features: int, k: int, density: float | None, seed: int
 ) -> torch.Tensor:
+    """Draw a rank-k Bernoulli matrix at an optional target density."""
     generator = torch.Generator().manual_seed(seed)
     beta = torch.randn(n_samples, k, generator=generator, dtype=torch.float64)
     energy = torch.randn(k, n_features, generator=generator, dtype=torch.float64)
@@ -84,6 +85,7 @@ def saturation_report(device: str, budget: int) -> None:
 
 
 def main() -> None:
+    """Run the learning-rate sweep from the command line."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--full", action="store_true", help="the whole grid")
     parser.add_argument("--budget", type=int, default=6000, help="max_iter to compare at")

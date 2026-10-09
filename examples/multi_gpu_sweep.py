@@ -30,6 +30,7 @@ def load_matrix(path: Path) -> np.ndarray:
 
 
 def main() -> None:
+    """Run a multi-device selection sweep and save its diagnostics."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("data", type=Path, help=".npy or .csv, samples x features")
     parser.add_argument("--out", type=Path, default=Path("results"))
@@ -67,7 +68,7 @@ def main() -> None:
     print(f"alpha      : {selector.best_alpha_}")
     print(f"rule       : {selector.selection_rule_}")
     print(f"converged  : {converged:.0%}")
-    print(f"tied k     : {selector.tied_n_components_.tolist()}")
+    print(f"eligible k : {selector.eligible_n_components_.tolist()}")
 
     if converged < 0.10:
         print(
@@ -77,9 +78,9 @@ def main() -> None:
         )
     elif selector.selection_rule_ == "parsimony":
         print(
-            "\nNOTE: k was not separated statistically -- the tied candidates above\n"
-            "were not distinguished, and the smallest was returned. Interpret k\n"
-            "over the tied set rather than as a unique choice."
+            "\nNOTE: a simpler cell was within one standard deviation of the\n"
+            "best mean held-out score. This window is a parsimony rule, not\n"
+            "evidence that the eligible component counts are equivalent."
         )
     elif selector.best_n_components_ in (min(args.k), max(args.k)):
         print(
@@ -100,8 +101,8 @@ def main() -> None:
                 "best_n_components": int(selector.best_n_components_),
                 "best_alpha": float(selector.best_alpha_),
                 "selection_rule": selector.selection_rule_,
-                "resolved": bool(selector.resolved_),
-                "tied_n_components": selector.tied_n_components_.tolist(),
+                "selection_threshold": float(selector.selection_threshold_),
+                "eligible_n_components": selector.eligible_n_components_.tolist(),
                 "converged_fraction": converged,
                 "n_repeats": int(selector.n_repeats_),
             },
