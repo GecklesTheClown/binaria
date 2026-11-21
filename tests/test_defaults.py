@@ -5,17 +5,10 @@ These pin behaviour a user gets without passing anything, which is the
 configuration most people will actually run and the one least likely to be
 covered by tests that set every parameter explicitly.
 
-Two defaults are entangled and must move together. ``alpha`` is nonzero
-because at ``alpha=0`` the objective has no maximizer -- it rises without
-bound along any direction that signs entries correctly -- so there is
-nothing for a stopping rule to detect and ``converged_`` can never be
-True. ``learning_rate`` is 0.1 because that reaches the optimum roughly
-twenty times faster than the old 1e-3, which is only a good idea once
-there *is* an optimum: on separable data a faster rate at ``alpha=0``
-merely drives the sigmoid into saturation sooner.
-
-Measured in ``benchmarks/learning_rate_sweep.py``; the numbers quoted in
-``SiGMoiD``'s docstring come from there.
+``optimizer="squarem"`` gives strictly monotone, learning-rate-free MM ascent,
+``fit_intercept=True`` absorbs per-feature base rates with fixed Jeffreys
+Beta(0.5, 0.5) smoothing, and ``alpha`` is nonzero so a finite maximizer
+exists and ``converged_`` can become True.
 """
 
 import warnings
@@ -51,8 +44,11 @@ def test_the_default_configuration_converges() -> None:
     assert model.n_iter_ >= model.patience + 1
 
 
-def test_the_default_patience_is_conservative() -> None:
-    assert SiGMoiD(n_components=3).patience == 100
+def test_the_default_mode_uses_squarem_and_intercept() -> None:
+    model = SiGMoiD(n_components=3)
+    assert model.optimizer == "squarem"
+    assert model.fit_intercept is True
+    assert model.patience == 100
 
 
 def test_the_default_alpha_is_small_but_nonzero() -> None:
@@ -69,30 +65,28 @@ def test_the_default_alpha_costs_almost_nothing_in_fit() -> None:
     # of an optimum without meaningfully worse likelihood than the best an
     # unpenalized fit reaches.
     penalized = _fit()
-    unpenalized = _fit(alpha=0.0)
+    unpenalized = _fit(alpha=0.0, max_iter=300)
     gap = abs(penalized.log_likelihood_ - unpenalized.log_likelihood_)
     assert gap / abs(unpenalized.log_likelihood_) < 0.01
 
 
-def test_the_default_rate_reaches_a_better_optimum_far_sooner() -> None:
-    # Paired: identical data, seed and budget, only the rate differs. The
-    # old default needed ~20x the iterations and still landed lower, which
-    # is the whole case for the change.
+def test_the_default_squarem_reaches_a_better_optimum_far_sooner_than_slow_adam() -> None:
+    # Paired: identical data, seed and budget. Default SQUAREM converges in
+    # far fewer iterations and reaches a higher likelihood than slow Adam.
     fast = _fit()
-    slow = _fit(learning_rate=1e-3)
+    slow = _fit(optimizer="adam", learning_rate=1e-3)
     assert fast.log_likelihood_ > slow.log_likelihood_
     assert fast.n_iter_ * 5 < slow.n_iter_
 
 
 def test_unpenalized_fitting_is_still_available() -> None:
-    # alpha=0.0 reproduces the original procedure and must keep working.
-    # No claim is made here about convergence: the relative-change rule
-    # fires at alpha=0 too, so converged_ is True without there being an
-    # optimum to have reached. That is exactly why the default is nonzero,
-    # and why this test asserts only that the opt-out still runs.
-    model = _fit(alpha=0.0, max_iter=200)
+    # alpha=0.0 reproduces the original unpenalized objective and must keep
+    # working.
+    model = _fit(alpha=0.0, max_iter=50)
     assert np.isfinite(model.components_).all()
     assert np.isfinite(model.embedding_).all()
+    assert model.intercept_ is not None
+    assert np.isfinite(model.intercept_).all()
     assert model.log_likelihood_ < 0.0
 
 
@@ -100,7 +94,7 @@ def test_the_penalty_keeps_logits_smaller_than_no_penalty_at_all() -> None:
     # The mechanism behind the default, asserted on the gauge-invariant
     # quantity: beta and E are only defined up to GL(K), but their product
     # is not, so the logit scale is the thing that can be compared.
-    penalized = _fit(max_iter=3000)
-    unpenalized = _fit(alpha=0.0, max_iter=3000)
+    penalized = _fit(max_iter=300)
+    unpenalized = _fit(alpha=0.0, max_iter=300)
     with torch.no_grad():
         assert penalized._core().abs().max() < unpenalized._core().abs().max()

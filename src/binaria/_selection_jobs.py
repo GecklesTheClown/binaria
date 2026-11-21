@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import torch
 
-from binaria._core import Core
+from binaria._core import Core, empirical_intercept
 from binaria._optim import GradientPath, OptimizerName, StoppingRule
 from binaria._optim import fit as _fit_core
 from binaria._selection_scoring import _Criterion, aic, bic, make_block_mask, param_count
@@ -43,6 +43,7 @@ class _FitJob:
     learning_rate: float
     optimizer: OptimizerName
     gradient: GradientPath
+    fit_intercept: bool = False
 
 
 # Keep only the current (path, device, dtype) in each worker. A persistent
@@ -122,6 +123,7 @@ def _execute_fit_job(job: _FitJob) -> _FitResult:
         )
 
     generator = torch.Generator(device=fit_device).manual_seed(job.init_seed)
+    intercept = empirical_intercept(data, mask=train_mask) if job.fit_intercept else None
     core = Core(
         n_samples=n_samples,
         n_features=n_features,
@@ -129,6 +131,8 @@ def _execute_fit_job(job: _FitJob) -> _FitResult:
         dtype=job.dtype,
         device=fit_device,
         generator=generator,
+        fit_intercept=job.fit_intercept,
+        intercept=intercept,
     )
 
     try:
@@ -157,7 +161,9 @@ def _execute_fit_job(job: _FitJob) -> _FitResult:
                 n_params: int | None = None
             else:
                 log_likelihood = core.log_likelihood(data).item()
-                n_params = param_count(n_samples, n_components, n_features)
+                n_params = param_count(
+                    n_samples, n_components, n_features, fit_intercept=job.fit_intercept
+                )
                 score = (
                     aic(log_likelihood, n_params)
                     if criterion.name == "aic"

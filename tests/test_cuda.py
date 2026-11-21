@@ -1,6 +1,7 @@
 """CUDA regressions; skipped on hosts without an accessible CUDA device."""
 
 import warnings
+from itertools import pairwise
 
 import numpy as np
 import pytest
@@ -97,3 +98,36 @@ def test_cuda_spawned_sweep_matches_serial_and_bounds_cached_data(tmp_path) -> N
         if column != "fit_time":
             assert np.array_equal(serial.cv_results_[column], parallel.cv_results_[column]), column
         assert np.array_equal(parallel.cv_results_[column], resumed.cv_results_[column]), column
+
+
+def test_cuda_squarem_float32_converges_with_intercept() -> None:
+    generator = torch.Generator().manual_seed(12)
+    beta_true = torch.randn(64, 3, dtype=torch.float32, generator=generator)
+    energy_true = torch.randn(3, 32, dtype=torch.float32, generator=generator)
+    data = torch.bernoulli(torch.sigmoid(-(beta_true @ energy_true)), generator=generator).cuda()
+
+    model = SiGMoiD(
+        3,
+        optimizer="squarem",
+        fit_intercept=True,
+        alpha=0.3,
+        dtype=torch.float32,
+        device="cuda",
+        patience=10,
+        max_iter=300,
+        random_state=0,
+        callbacks=[History(diagnostics=True)],
+    ).fit(data)
+
+    assert model.converged_ is True
+    assert model._core.beta.device.type == "cuda"
+    assert model._core.beta.dtype == torch.float32
+    assert model._core.intercept is not None
+    assert model._core.intercept.device.type == "cuda"
+    assert model._core.intercept.dtype == torch.float32
+    objectives = model.history_.objective
+    assert all(b >= a - 1e-4 for a, b in pairwise(objectives))
+    transformed = model.transform(data[:8], output="torch")
+    assert transformed.device.type == "cuda"
+    assert transformed.dtype == torch.float32
+    assert torch.isfinite(transformed).all()

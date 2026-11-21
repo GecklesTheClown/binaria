@@ -109,7 +109,16 @@ def test_alpha_shrinks_parameters(gradient: str) -> None:
     for alpha in (0.0, 0.01, 0.1, 1.0):
         torch.manual_seed(42)
         core = Core(n_samples=40, n_features=25, n_components=6)
-        fit(core, data, max_iter=400, lr=0.05, tol=0.0, alpha=alpha, gradient=gradient)  # type: ignore[arg-type]
+        fit(
+            core,
+            data,
+            optimizer="adam",
+            max_iter=400,
+            lr=0.05,
+            tol=0.0,
+            alpha=alpha,
+            gradient=gradient,  # type: ignore[arg-type]
+        )
         with torch.no_grad():
             norms.append(core.l2_penalty().item())
     # STRICTLY decreasing in alpha. Not `norms == sorted(norms,
@@ -132,7 +141,16 @@ def test_alpha_bounds_logit_magnitude() -> None:
     for alpha in (0.0, 1.0):
         torch.manual_seed(42)
         core = Core(n_samples=80, n_features=40, n_components=8)
-        fit(core, data, mask=train_mask, max_iter=800, lr=0.05, tol=0.0, alpha=alpha)
+        fit(
+            core,
+            data,
+            mask=train_mask,
+            optimizer="adam",
+            max_iter=800,
+            lr=0.05,
+            tol=0.0,
+            alpha=alpha,
+        )
         with torch.no_grad():
             magnitudes.append(core().abs().max().item())
 
@@ -168,7 +186,9 @@ def test_convergence_watches_the_objective_not_the_log_likelihood() -> None:
 
     torch.manual_seed(42)
     core = Core(n_samples=80, n_features=40, n_components=8)
-    fit(core, data, mask=train_mask, max_iter=1500, lr=0.05, tol=0.0)  # unregularized blow-up
+    fit(
+        core, data, mask=train_mask, optimizer="adam", max_iter=1500, lr=0.05, tol=0.0
+    )  # unregularized blow-up
     with torch.no_grad():
         assert core.l2_penalty().item() > 1000.0, "warm-up should leave parameters large"
 
@@ -218,8 +238,52 @@ def test_both_gradient_paths_agree_through_the_whole_fit(alpha: float) -> None:
     for path in ("analytic", "autograd"):
         torch.manual_seed(42)
         core = Core(n_samples=40, n_features=25, n_components=5)
-        fit(core, data, max_iter=300, lr=0.05, tol=0.0, alpha=alpha, gradient=path)  # type: ignore[arg-type]
+        fit(
+            core,
+            data,
+            optimizer="adam",
+            max_iter=300,
+            lr=0.05,
+            tol=0.0,
+            alpha=alpha,
+            gradient=path,  # type: ignore[arg-type]
+        )
         results.append(core.beta.detach().clone())
 
     # Bit-identical: same seed, same arithmetic, same order of operations.
     assert torch.equal(results[0], results[1])
+
+
+@pytest.mark.parametrize("optimizer", ["squarem", "adam"])
+def test_constant_columns_stay_finite_and_drive_energy_to_zero(optimizer: str) -> None:
+    from binaria import SiGMoiD
+
+    data = _synthetic_binary(60, 20, true_k=3, seed=5)
+    data[:, 0] = 1.0  # 100%-core column
+    data[:, 1] = 0.0  # 0%-absent column
+
+    model = SiGMoiD(
+        3,
+        optimizer=optimizer,  # type: ignore[arg-type]
+        fit_intercept=True,
+        alpha=0.3,
+        learning_rate=0.05,
+        tol=1e-8,
+        patience=10,
+        max_iter=2000,
+        random_state=0,
+    ).fit(data)
+
+    assert model.intercept_ is not None
+    assert torch.isfinite(torch.as_tensor(model.intercept_)).all()
+    assert torch.isfinite(torch.as_tensor(model.components_)).all()
+    assert torch.isfinite(torch.as_tensor(model.embedding_)).all()
+    assert model.intercept_[0] > 3.0
+    assert model.intercept_[1] < -3.0
+
+    col_norms = torch.linalg.vector_norm(torch.as_tensor(model.components_), dim=0)
+    assert col_norms[0].item() < 0.05
+    assert col_norms[1].item() < 0.05
+    assert col_norms[2:].mean().item() > 0.2
+    assert col_norms[0].item() < 0.05 * col_norms[2:].mean().item()
+    assert col_norms[1].item() < 0.05 * col_norms[2:].mean().item()

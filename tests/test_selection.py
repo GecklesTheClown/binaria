@@ -124,11 +124,14 @@ def test_worker_data_cache_keeps_dtypes_separate(tmp_path: Path) -> None:
     assert float64.dtype == torch.float64
 
 
-def test_masked_fit_ignores_held_out_entries() -> None:
+@pytest.mark.parametrize("fit_intercept", [False, True])
+def test_masked_fit_ignores_held_out_entries(fit_intercept: bool) -> None:
     # Corrupting only the held-out block must not change a masked fit at
     # all. This is the strongest available check that the mask really is
     # excluding those entries from the objective, rather than merely
     # down-weighting them somewhere.
+    from binaria._core import empirical_intercept
+
     data = _synthetic_binary(30, 20, true_k=3)
     train_mask, test_mask = make_block_mask(30, 20, seed=0)
     corrupted = torch.where(test_mask.bool(), 1.0 - data, data)
@@ -136,8 +139,15 @@ def test_masked_fit_ignores_held_out_entries() -> None:
     results = []
     for matrix in (data, corrupted):
         torch.manual_seed(42)
-        core = Core(n_samples=30, n_features=20, n_components=3)
-        fit(core, matrix, mask=train_mask, max_iter=50, lr=0.01, tol=0.0)
+        intercept = empirical_intercept(matrix, mask=train_mask) if fit_intercept else None
+        core = Core(
+            n_samples=30,
+            n_features=20,
+            n_components=3,
+            fit_intercept=fit_intercept,
+            intercept=intercept,
+        )
+        fit(core, matrix, mask=train_mask, max_iter=30, lr=0.01, tol=0.0)
         results.append(core.beta.detach().clone())
 
     assert torch.equal(results[0], results[1])
@@ -148,6 +158,7 @@ def test_masked_fit_ignores_held_out_entries() -> None:
 
 def test_param_count() -> None:
     assert param_count(100, 5, 20) == 100 * 5 + 5 * 20
+    assert param_count(100, 5, 20, fit_intercept=True) == 100 * 5 + 5 * 20 + 20
 
 
 def test_aic_and_bic_penalise_complexity() -> None:
@@ -292,7 +303,21 @@ def test_selector_aic_has_no_partition_but_has_params() -> None:
         selector.fit(data)
 
     assert all(seed is None for seed in selector.cv_results_["partition_seed"])
-    assert selector.cv_results_["n_params"][0] == param_count(40, 2, 20)
+    assert selector.cv_results_["n_params"][0] == param_count(40, 2, 20, fit_intercept=True)
+
+    no_intercept = SiGMoiDSelector(
+        [2],
+        alpha_range=(0.0,),
+        criterion="aic",
+        fit_intercept=False,
+        n_repeats=1,
+        max_iter=10,
+        random_state=0,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        no_intercept.fit(data)
+    assert no_intercept.cv_results_["n_params"][0] == param_count(40, 2, 20, fit_intercept=False)
 
 
 def test_selector_warns_about_unconverged_fits_but_keeps_them() -> None:
@@ -553,9 +578,12 @@ def test_rejects_a_bad_n_repeats_value() -> None:
         {"patience": 0},
         {"patience": True},
         {"patience": 1.5},
+        {"optimizer": "wrong"},
         {"stopping_rule": "wrong"},
+        {"optimizer": "squarem", "stopping_rule": "energy_gradient"},
         {"learning_rate": 0.0},
         {"gradient": "wrong"},
+        {"fit_intercept": 1},
         {"dtype": torch.int64},
         {"random_state": -1},
     ],
@@ -587,6 +615,7 @@ def test_energy_gradient_stopping_rule_supports_penalized_selector_cells() -> No
         [2],
         alpha_range=(0.0, 0.1),
         n_repeats=2,
+        optimizer="adam",
         stopping_rule="energy_gradient",
         tol=1e9,
         patience=1,
@@ -594,6 +623,29 @@ def test_energy_gradient_stopping_rule_supports_penalized_selector_cells() -> No
     ).fit(_synthetic_binary(20, 10, true_k=2).numpy())
 
     assert bool(selector.cv_results_["converged"].all())
+
+
+def test_selector_squarem_with_intercept_converges_and_records_schema() -> None:
+    data = _synthetic_binary(48, 24, true_k=3, seed=4).numpy()
+    selector = SiGMoiDSelector(
+        [2, 3, 4],
+        alpha_range=(0.3, 1.0),
+        optimizer="squarem",
+        fit_intercept=True,
+        n_repeats=2,
+        patience=10,
+        max_iter=300,
+        random_state=0,
+        audit=True,
+    ).fit(data)
+
+    assert selector.optimizer == "squarem"
+    assert selector.fit_intercept is True
+    assert bool(selector.cv_results_["converged"].all())
+    assert selector.best_n_components_ in (2, 3, 4)
+    assert selector.audit_trail_["settings"]["result_schema_version"] == 6
+    assert selector.audit_trail_["settings"]["fit_intercept"] is True
+    assert selector.audit_trail_["settings"]["optimizer"] == "squarem"
 
 
 def test_default_alpha_range_resolves_by_criterion() -> None:

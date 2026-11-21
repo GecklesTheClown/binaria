@@ -101,14 +101,16 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
     max_iter : int, default=6000
         Maximum optimizer iterations for each fit. Check
         ``cv_results_["converged"]`` when interpreting the result.
-    tol, patience, stopping_rule, learning_rate, optimizer, gradient, dtype, device
+    tol, patience, stopping_rule, learning_rate, optimizer, gradient, fit_intercept, dtype, device
         Passed through to each individual fit.
 
-        ``optimizer`` accepts ``"adam"`` (the default) or ``"sgd"``.
+        ``optimizer`` accepts ``"squarem"`` (the default), ``"adam"``, or
+        ``"sgd"``. ``"squarem"`` requires ``stopping_rule="objective"``.
         SGD is full-batch plain gradient ascent with zero momentum, not
         minibatch training. Set its ``learning_rate`` explicitly; the 1e-4
         shown in the documentation is illustrative rather than a validated
-        or universally safe recommendation.
+        or universally safe recommendation. ``fit_intercept`` defaults to
+        ``True``.
     executor : Executor or None, default=None
         How to run the fits. ``None`` runs them in this process, one at a
         time. Pass ``MultiGPUExecutor()`` to spread them across devices.
@@ -187,8 +189,9 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
         patience: int = 100,
         stopping_rule: StoppingRule = "objective",
         learning_rate: float = 0.1,
-        optimizer: OptimizerName = "adam",
+        optimizer: OptimizerName = "squarem",
         gradient: GradientPath = "analytic",
+        fit_intercept: bool = True,
         random_state: int | None = None,
         dtype: torch.dtype = torch.float64,
         device: str | torch.device | None = None,
@@ -208,6 +211,7 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
         self.learning_rate = learning_rate
         self.optimizer = optimizer
         self.gradient = gradient
+        self.fit_intercept = fit_intercept
         self.random_state = random_state
         self.dtype = dtype
         self.device = device
@@ -334,7 +338,7 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
         # changed setting resumes silently and corrupts the sweep, while a
         # spurious one only costs a refit.
         fingerprint: dict[str, object] = {
-            "result_schema_version": 5,
+            "result_schema_version": 6,
             "package_version": importlib.metadata.version("binaria"),
             "components": tuple(components),
             "alphas": tuple(alphas),
@@ -348,6 +352,7 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
             "learning_rate": self.learning_rate,
             "optimizer": self.optimizer,
             "gradient": self.gradient,
+            "fit_intercept": self.fit_intercept,
             "dtype": str(self.dtype),
             "device": str(data.device),
             "shape": tuple(data.shape),
@@ -401,6 +406,7 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
                     learning_rate=self.learning_rate,
                     optimizer=self.optimizer,
                     gradient=self.gradient,
+                    fit_intercept=self.fit_intercept,
                 )
                 for repeat, (k_index, n_components, alpha) in product(range(n_repeats), cells)
             ]
@@ -579,11 +585,17 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
             or self.patience < 1
         ):
             raise ValueError(f"patience must be a positive int, got {self.patience!r}")
+        if self.optimizer not in ("adam", "sgd", "squarem"):
+            raise ValueError(
+                f"Unknown optimizer {self.optimizer!r}; expected 'adam', 'sgd', or 'squarem'"
+            )
         if self.stopping_rule not in ("objective", "energy_gradient"):
             raise ValueError(
                 "stopping_rule must be 'objective' or 'energy_gradient', "
                 f"got {self.stopping_rule!r}"
             )
+        if self.optimizer == "squarem" and self.stopping_rule == "energy_gradient":
+            raise ValueError("SQUAREM optimizer requires objective stopping")
         if (
             not isinstance(self.learning_rate, Real)
             or not math.isfinite(self.learning_rate)
@@ -594,6 +606,8 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
             )
         if self.gradient not in ("analytic", "autograd"):
             raise ValueError(f"gradient must be 'analytic' or 'autograd', got {self.gradient!r}")
+        if not isinstance(self.fit_intercept, bool):
+            raise ValueError(f"fit_intercept must be a bool, got {self.fit_intercept!r}")
         if self.dtype not in (torch.float32, torch.float64):
             raise ValueError(f"dtype must be torch.float32 or torch.float64, got {self.dtype!r}")
         if self.random_state is not None and (

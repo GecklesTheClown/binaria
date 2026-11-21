@@ -38,7 +38,9 @@ def test_callback_state_and_core_describe_the_same_completed_iteration() -> None
             del optimizer
             tensor = torch.as_tensor(data, dtype=core.beta.dtype, device=core.beta.device)
             assert state.log_likelihood == core.log_likelihood(tensor).item()
-            assert state.objective == state.log_likelihood - 0.2 * state.l2_penalty
+            assert state.objective == pytest.approx(
+                state.log_likelihood - 0.2 * state.l2_penalty - core.intercept_penalty().item()
+            )
             states.append(state)
 
     recorder = Recorder()
@@ -70,6 +72,7 @@ def test_only_the_iteration_that_exhausts_patience_is_marked_final() -> None:
     fit(
         Core(12, 8, 2),
         data,
+        optimizer="adam",
         alpha=0.1,
         lr=0.0,
         max_iter=10,
@@ -96,8 +99,11 @@ def test_diagnostic_history_records_the_penalized_objective() -> None:
     ).fit(_binary())
 
     penalty = np.square(model.embedding_).sum() + np.square(model.components_).sum()
+    intercept_penalty = model._core.intercept_penalty().item()
     assert model.history_.l2_penalty[-1] == pytest.approx(penalty)
-    assert model.history_.objective[-1] == pytest.approx(model.log_likelihood_ - alpha * penalty)
+    assert model.history_.objective[-1] == pytest.approx(
+        model.log_likelihood_ - alpha * penalty - intercept_penalty
+    )
 
 
 def test_diagnostic_history_records_logit_factor_and_saturation_metrics() -> None:
@@ -113,7 +119,8 @@ def test_diagnostic_history_records_logit_factor_and_saturation_metrics() -> Non
     ).fit(_binary())
 
     history = model.history_
-    logits = -(model.embedding_ @ model.components_)
+    assert model.intercept_ is not None
+    logits = -(model.embedding_ @ model.components_) + model.intercept_
     probabilities = 1.0 / (1.0 + np.exp(-logits))
     beta_norm = np.linalg.norm(model.embedding_)
     energy_norm = np.linalg.norm(model.components_)
@@ -215,7 +222,7 @@ def test_checkpoint_round_trips_model_and_optimizer_state(tmp_path: Path) -> Non
     core = Core(2, 2, 1)
     path = tmp_path / "nested" / "fit.pt"
 
-    fit(core, data, max_iter=2, tol=0.0, callbacks=[Checkpoint(path, every=1)])
+    fit(core, data, optimizer="adam", max_iter=2, tol=0.0, callbacks=[Checkpoint(path, every=1)])
 
     restored = Core(2, 2, 1)
     optimizer = torch.optim.Adam(restored.parameters(), lr=1e-3, maximize=True)
@@ -228,6 +235,25 @@ def test_checkpoint_round_trips_model_and_optimizer_state(tmp_path: Path) -> Non
     assert not path.with_name(path.name + ".tmp").exists()
 
 
+def test_checkpoint_works_with_stateless_squarem_optimizer(tmp_path: Path) -> None:
+    from binaria._optim import _NullOptimizer
+
+    data = torch.tensor([[0.0, 1.0], [1.0, 0.0]], dtype=torch.float64)
+    core = Core(2, 2, 1, fit_intercept=True)
+    path = tmp_path / "squarem-fit.pt"
+
+    fit(core, data, optimizer="squarem", max_iter=2, tol=0.0, callbacks=[Checkpoint(path, every=1)])
+
+    restored = Core(2, 2, 1, fit_intercept=True)
+    iteration = load_checkpoint(path, restored, _NullOptimizer())  # type: ignore[arg-type]
+
+    assert iteration == 2
+    assert torch.equal(restored.beta, core.beta)
+    assert torch.equal(restored.energy, core.energy)
+    assert restored.intercept is not None and core.intercept is not None
+    assert torch.equal(restored.intercept, core.intercept)
+
+
 def test_unregularized_diagnostics_report_actual_factor_norms() -> None:
     model = SiGMoiD(
         2, alpha=0.0, max_iter=3, random_state=0, callbacks=[History(diagnostics=True)]
@@ -236,4 +262,6 @@ def test_unregularized_diagnostics_report_actual_factor_norms() -> None:
     assert expected > 0
     assert model.history_.l2_penalty[-1] == pytest.approx(expected)
     assert model.history_.factor_norm[-1] == pytest.approx(np.sqrt(expected))
-    assert model.history_.objective[-1] == model.log_likelihood_
+    assert model.history_.objective[-1] == pytest.approx(
+        model.log_likelihood_ - model._core.intercept_penalty().item()
+    )

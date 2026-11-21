@@ -30,7 +30,22 @@ def normal_init(
     return std * torch.randn(shape, dtype=dtype, device=device, generator=generator)
 
 
+def empirical_intercept(data: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+    """Jeffreys Beta(0.5, 0.5) smoothed empirical log-odds per feature."""
+    obs_sum = (
+        data.sum(dim=0, dtype=torch.float64)
+        if mask is None
+        else (mask * data).sum(dim=0, dtype=torch.float64)
+    )
+    obs_count: float | torch.Tensor = (
+        float(data.shape[0]) if mask is None else mask.sum(dim=0, dtype=torch.float64)
+    )
+    return torch.logit((obs_sum + 0.5) / (obs_count + 1.0)).to(data.dtype)
+
+
 class Core(nn.Module):
+    intercept: nn.Parameter | None
+
     def __init__(
         self,
         n_samples: int,
@@ -42,6 +57,8 @@ class Core(nn.Module):
         generator: torch.Generator | None = None,
         beta: torch.Tensor | None = None,
         energy: torch.Tensor | None = None,
+        fit_intercept: bool = False,
+        intercept: torch.Tensor | None = None,
     ) -> None:
         super().__init__()
         if device is None:
@@ -49,6 +66,8 @@ class Core(nn.Module):
                 device = beta.device
             elif energy is not None:
                 device = energy.device
+            elif intercept is not None:
+                device = intercept.device
         if beta is None:
             beta = normal_init((n_samples, n_components), dtype, device=device, generator=generator)
         if energy is None:
@@ -57,11 +76,21 @@ class Core(nn.Module):
             )
         self.beta = nn.Parameter(beta)
         self.energy = nn.Parameter(energy)
+        if fit_intercept:
+            if intercept is None:
+                intercept = torch.zeros(n_features, dtype=dtype, device=device)
+            self.intercept = nn.Parameter(intercept)
+        else:
+            self.intercept = None
 
     def forward(self) -> torch.Tensor:
-        # Eq 1: pi = sigmoid(-beta @ energy). The minus sign is the model,
-        # not a transcription error -- logits are -(beta @ energy).
-        return -(self.beta @ self.energy)
+        # Eq 1: pi = sigmoid(-beta @ energy) (+ intercept when enabled).
+        # The minus sign is the model, not a transcription error -- logits are
+        # -(beta @ energy) (or -(beta @ energy) + intercept).
+        logits = -(self.beta @ self.energy)
+        if self.intercept is not None:
+            return logits + self.intercept
+        return logits
 
     def log_likelihood(
         self, data: torch.Tensor, *, mask: torch.Tensor | None = None
@@ -124,3 +153,9 @@ class Core(nn.Module):
         the model's equations.
         """
         return self.beta.pow(2).sum() + self.energy.pow(2).sum()
+
+    def intercept_penalty(self) -> torch.Tensor:
+        """Fixed Beta(0.5, 0.5) Jeffreys smoothing penalty on the intercept."""
+        if self.intercept is None:
+            return torch.zeros((), dtype=self.beta.dtype, device=self.beta.device)
+        return 0.5 * (F.softplus(self.intercept) + F.softplus(-self.intercept)).sum()

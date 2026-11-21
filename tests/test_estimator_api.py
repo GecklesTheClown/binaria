@@ -117,10 +117,15 @@ def test_fit_sets_the_documented_attributes_with_the_right_shapes() -> None:
     model = _fitted()
     assert model.components_.shape == (3, 20)
     assert model.embedding_.shape == (40, 3)
+    assert model.intercept_ is not None
+    assert model.intercept_.shape == (20,)
     assert isinstance(model.n_iter_, int)
     assert model.fit_time_ > 0.0
     assert isinstance(model.converged_, bool)
     assert model.log_likelihood_ < 0.0  # a sum of log probabilities
+
+    no_intercept = _fitted(fit_intercept=False)
+    assert no_intercept.intercept_ is None
 
 
 @pytest.mark.parametrize(
@@ -135,6 +140,8 @@ def test_fit_sets_the_documented_attributes_with_the_right_shapes() -> None:
         {"stopping_rule": "wrong"},
         {"learning_rate": 0.0},
         {"alpha": -1.0},
+        {"fit_intercept": 1},
+        {"fit_intercept": "yes"},
         {"gradient": "wrong"},
         {"dtype": torch.int64},
         {"random_state": -1},
@@ -162,6 +169,7 @@ def test_fit_does_not_disturb_global_rng_state() -> None:
 def test_energy_gradient_stopping_rule_supports_a_penalized_fit() -> None:
     model = SiGMoiD(
         n_components=2,
+        optimizer="adam",
         stopping_rule="energy_gradient",
         tol=1e9,
         patience=1,
@@ -267,7 +275,10 @@ def test_sample_only_ever_emits_latent_states_seen_in_training() -> None:
     # beta is only identified up to GL(K): each sampled row's probability
     # vector must coincide with some training row's.
     model = _fitted()
-    training_probabilities = 1.0 / (1.0 + np.exp(model.embedding_ @ model.components_))
+    assert model.intercept_ is not None
+    training_probabilities = 1.0 / (
+        1.0 + np.exp(model.embedding_ @ model.components_ - model.intercept_)
+    )
 
     n_draws = 200
     samples = model.sample(n_draws, random_state=3)

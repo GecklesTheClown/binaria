@@ -11,7 +11,7 @@ import torch
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.utils.validation import check_is_fitted
 
-from binaria._core import Core
+from binaria._core import Core, empirical_intercept
 from binaria._optim import (
     GradientPath,
     OptimizerName,
@@ -62,22 +62,24 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
     learning_rate : float, default=0.1
         Optimizer learning rate. The default is provisional and intended
         for Adam; choose an explicit value when using SGD.
-    optimizer : {"adam", "sgd"}, default="adam"
-        PyTorch optimizer used for every optimization path, including the
-        beta-only fits performed by ``transform`` and ``score``. ``"sgd"``
-        is full-batch plain gradient ascent with zero momentum; it is not
-        minibatch training. Because the likelihood is summed over the
-        matrix, SGD gradient magnitudes depend on matrix shape. Set an
-        explicit ``learning_rate`` and tune it for the data. The 1e-4 used
-        in the documentation is illustrative, not a validated or universally
-        safe recommendation.
+    optimizer : {"squarem", "adam", "sgd"}, default="squarem"
+        Optimizer used for every optimization path, including the beta-only
+        fits performed by ``transform`` and ``score``. ``"squarem"`` is
+        SQUAREM-accelerated majorization-minimization with strict monotone
+        ascent and requires ``stopping_rule="objective"``. ``"adam"`` and
+        ``"sgd"`` use PyTorch gradient ascent; ``"sgd"`` is full-batch plain
+        gradient ascent with zero momentum, not minibatch training. Because
+        the likelihood is summed over the matrix, SGD gradient magnitudes
+        depend on matrix shape. Set an explicit ``learning_rate`` and tune
+        it for the data.
     gradient : {"analytic", "autograd"}, default="analytic"
         Which gradient path to use during fitting. Both are mathematically
         equivalent; "analytic" avoids per-iteration autograd graph
         construction.
     alpha : float, default=0.03
         L2 regularization strength. The fitted objective becomes
-        ``log_likelihood - alpha * (||embedding_||^2 + ||components_||^2)``.
+        ``log_likelihood - alpha * (||embedding_||^2 + ||components_||^2)``
+        (minus the Jeffreys intercept penalty when ``fit_intercept=True``).
 
         Pass ``alpha=0.0`` for the unpenalized objective. For separable
         data, an unpenalized Bernoulli likelihood may approach its
@@ -87,6 +89,11 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
 
         ``log_likelihood_`` remains the *unpenalized* log-likelihood
         regardless of ``alpha``.
+    fit_intercept : bool, default=True
+        Whether to fit a per-feature log-odds intercept ``intercept_`` with
+        fixed Beta(0.5, 0.5) Jeffreys smoothing so logits become
+        ``-(embedding_ @ components_) + intercept_``. Pass ``False`` for
+        the zero-intercept paper formulation ``-(embedding_ @ components_)``.
     random_state : int or None, default=None
         Seed used to initialize parameters. Fitting does not modify
         PyTorch's global random state.
@@ -118,6 +125,9 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
     embedding_ : ndarray of shape (n_samples, n_components)
         Fitted per-sample latent factors (beta) for the data passed to
         ``fit``.
+    intercept_ : ndarray of shape (n_features,) or None
+        Fitted per-feature log-odds intercepts when ``fit_intercept=True``,
+        otherwise ``None``.
     n_iter_ : int
         Number of iterations actually run.
     fit_time_ : float
@@ -149,9 +159,10 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
         patience: int = 100,
         stopping_rule: StoppingRule = "objective",
         learning_rate: float = 0.1,
-        optimizer: OptimizerName = "adam",
+        optimizer: OptimizerName = "squarem",
         gradient: GradientPath = "analytic",
         alpha: float = 0.03,
+        fit_intercept: bool = True,
         random_state: int | None = None,
         device: str | torch.device | None = None,
         dtype: torch.dtype = torch.float64,
@@ -171,6 +182,7 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
         self.optimizer = optimizer
         self.gradient = gradient
         self.alpha = alpha
+        self.fit_intercept = fit_intercept
         self.random_state = random_state
         self.device = device
         self.dtype = dtype
@@ -257,6 +269,8 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
             )
         if not isinstance(self.alpha, Real) or not math.isfinite(self.alpha) or self.alpha < 0:
             raise ValueError(f"alpha must be a finite non-negative number, got {self.alpha!r}")
+        if not isinstance(self.fit_intercept, bool):
+            raise ValueError(f"fit_intercept must be a bool, got {self.fit_intercept!r}")
         if self.gradient not in ("analytic", "autograd"):
             raise ValueError(f"gradient must be 'analytic' or 'autograd', got {self.gradient!r}")
         if self.dtype not in (torch.float32, torch.float64):
@@ -303,6 +317,7 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
         if self.random_state is not None:
             generator = torch.Generator(device=data.device).manual_seed(self.random_state)
 
+        intercept = empirical_intercept(data) if self.fit_intercept else None
         core = Core(
             n_samples=n_samples,
             n_features=n_features,
@@ -310,6 +325,8 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
             dtype=self.dtype,
             device=data.device,
             generator=generator,
+            fit_intercept=self.fit_intercept,
+            intercept=intercept,
         )
 
         callbacks, history = self._prepare_callbacks()
@@ -332,6 +349,9 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
         self.n_features_in_ = n_features
         self.components_ = to_output(core.energy, output="numpy")
         self.embedding_ = to_output(core.beta, output="numpy")
+        self.intercept_ = (
+            to_output(core.intercept, output="numpy") if core.intercept is not None else None
+        )
         self.n_iter_ = result.n_iter
         self.fit_time_ = result.fit_time
         self.converged_ = result.converged
@@ -341,9 +361,13 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
 
     def _fit_beta_only(self, data: torch.Tensor) -> torch.Tensor:
         # Infer fresh beta from zero with the original budget and frozen
-        # energy. Keep autograd and objective stopping for compatibility.
+        # energy (and frozen intercept when present). Keep autograd and
+        # objective stopping for compatibility.
         n_samples = data.shape[0]
         frozen_energy = self._core.energy.detach().clone()
+        frozen_intercept = (
+            self._core.intercept.detach().clone() if self._core.intercept is not None else None
+        )
         new_core = Core(
             n_samples=n_samples,
             n_features=data.shape[1],
@@ -351,6 +375,8 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
             dtype=self.dtype,
             beta=torch.zeros(n_samples, self.n_components, dtype=self.dtype, device=data.device),
             energy=frozen_energy,
+            fit_intercept=frozen_intercept is not None,
+            intercept=frozen_intercept,
         )
         _fit_core(
             new_core,
@@ -457,6 +483,9 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
                 f"was fit with {self._core.energy.shape[1]}"
             )
         beta = self._fit_beta_only(data)
+        frozen_intercept = (
+            self._core.intercept.detach().clone() if self._core.intercept is not None else None
+        )
         scoring_core = Core(
             n_samples=data.shape[0],
             n_features=data.shape[1],
@@ -464,6 +493,8 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
             dtype=self.dtype,
             beta=beta,
             energy=self._core.energy.detach(),
+            fit_intercept=frozen_intercept is not None,
+            intercept=frozen_intercept,
         )
         with torch.no_grad():
             return scoring_core.log_likelihood(data).item()
@@ -524,6 +555,8 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
         with torch.no_grad():
             sampled_beta = self._core.beta[indices]
             logits = -(sampled_beta @ self._core.energy)
+            if self._core.intercept is not None:
+                logits = logits + self._core.intercept
             probabilities = torch.sigmoid(logits)
             samples = torch.bernoulli(probabilities, generator=generator)
         return to_output(samples, output=output)

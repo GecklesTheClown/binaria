@@ -72,16 +72,23 @@ def make_block_mask(
     return train_mask, test_mask
 
 
-def param_count(n_samples: int, n_components: int, n_features: int) -> int:
+def param_count(
+    n_samples: int,
+    n_components: int,
+    n_features: int,
+    fit_intercept: bool = False,
+) -> int:
     """
-    Number of free parameters: ``s*k + k*i``.
+    Number of free parameters: ``s*k + k*i`` (plus ``i`` with an intercept).
 
     This is the count used in the paper: every entry of ``beta`` (s x k)
-    plus every entry of ``energy`` (k x i). It does not adjust for the
-    ``GL(K)`` gauge freedom under which multiple factor pairs produce the
-    same predictions.
+    plus every entry of ``energy`` (k x i), plus ``n_features`` when
+    ``fit_intercept=True``. It does not adjust for the ``GL(K)`` gauge
+    freedom under which multiple factor pairs produce the same predictions.
     """
-    return n_samples * n_components + n_components * n_features
+    return (
+        n_samples * n_components + n_components * n_features + (n_features if fit_intercept else 0)
+    )
 
 
 def aic(log_likelihood: float, n_params: int) -> float:

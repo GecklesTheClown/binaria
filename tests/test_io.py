@@ -58,6 +58,8 @@ def test_round_trip_preserves_parameters_bitwise(tmp_path: Path) -> None:
 
     assert np.array_equal(model.components_, reloaded.components_)
     assert np.array_equal(model.embedding_, reloaded.embedding_)
+    assert model.intercept_ is not None and reloaded.intercept_ is not None
+    assert np.array_equal(model.intercept_, reloaded.intercept_)
 
 
 def test_round_trip_preserves_fit_metadata(tmp_path: Path) -> None:
@@ -96,6 +98,7 @@ def test_loading_a_legacy_save_preserves_the_old_one_hit_rule(tmp_path: Path) ->
 def test_round_trip_preserves_the_energy_gradient_stopping_rule(tmp_path: Path) -> None:
     model = _fitted(
         alpha=0.2,
+        optimizer="adam",
         stopping_rule="energy_gradient",
         tol=1e9,
         patience=1,
@@ -107,6 +110,39 @@ def test_round_trip_preserves_the_energy_gradient_stopping_rule(tmp_path: Path) 
     reloaded = load(path)
 
     assert reloaded.stopping_rule == "energy_gradient"
+
+
+def test_round_trip_with_intercept_and_legacy_save_without_intercept(tmp_path: Path) -> None:
+    data = _binary()
+    with_intercept = _fitted(fit_intercept=True, optimizer="squarem")
+    path = tmp_path / "with-intercept.pt"
+    save(with_intercept, path)
+    reloaded = load(path)
+
+    assert reloaded.fit_intercept is True
+    assert with_intercept.intercept_ is not None and reloaded.intercept_ is not None
+    assert np.array_equal(with_intercept.intercept_, reloaded.intercept_)
+    assert np.array_equal(with_intercept.transform(data), reloaded.transform(data))
+    assert with_intercept.score(data) == reloaded.score(data)
+    assert np.array_equal(
+        with_intercept.sample(10, random_state=4), reloaded.sample(10, random_state=4)
+    )
+
+    # Legacy save: no `fit_intercept` in params and no `intercept` in state_dict.
+    no_intercept = _fitted(fit_intercept=False, optimizer="adam")
+    legacy_path = tmp_path / "legacy-no-intercept.pt"
+    save(no_intercept, legacy_path)
+    state = torch.load(legacy_path, weights_only=False)
+    del state["params"]["fit_intercept"]
+    assert "intercept" not in state["model_state_dict"]
+    torch.save(state, legacy_path)
+
+    legacy_reloaded = load(legacy_path)
+    assert legacy_reloaded.fit_intercept is False
+    assert legacy_reloaded.intercept_ is None
+    assert legacy_reloaded._core.intercept is None
+    assert np.array_equal(no_intercept.transform(data), legacy_reloaded.transform(data))
+    assert no_intercept.score(data) == legacy_reloaded.score(data)
 
 
 def test_saving_an_unfitted_estimator_raises(tmp_path: Path) -> None:

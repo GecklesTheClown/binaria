@@ -82,10 +82,13 @@ def load(path: str | Path, *, map_location: str | torch.device | None = "cpu") -
     # Preserve that behaviour when an old save is re-fit or used by score().
     params.setdefault("patience", 1)
     params.setdefault("stopping_rule", "objective")
+    params.setdefault("fit_intercept", False)
+    params.setdefault("optimizer", "adam")
     estimator = SiGMoiD(**params)
 
     beta = state["model_state_dict"]["beta"]
     energy = state["model_state_dict"]["energy"]
+    intercept = state["model_state_dict"].get("intercept")
     core = Core(
         n_samples=beta.shape[0],
         n_features=energy.shape[1],
@@ -93,12 +96,17 @@ def load(path: str | Path, *, map_location: str | torch.device | None = "cpu") -
         dtype=beta.dtype,
         beta=beta.clone(),
         energy=energy.clone(),
+        fit_intercept=intercept is not None,
+        intercept=intercept.clone() if intercept is not None else None,
     )
 
     estimator._core = core
     estimator.n_features_in_ = energy.shape[1]
     estimator.components_ = to_output(core.energy, output="numpy")
     estimator.embedding_ = to_output(core.beta, output="numpy")
+    estimator.intercept_ = (
+        to_output(core.intercept, output="numpy") if core.intercept is not None else None
+    )
     estimator.n_iter_ = state["n_iter_"]
     estimator.fit_time_ = state["fit_time_"]
     estimator.converged_ = state["converged_"]

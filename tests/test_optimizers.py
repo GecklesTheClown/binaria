@@ -1,4 +1,5 @@
 import warnings
+from itertools import pairwise
 
 import pytest
 import torch
@@ -33,7 +34,7 @@ def test_patience_requires_consecutive_small_objective_changes() -> None:
     core = Core(4, 3, 2)
     data = torch.zeros((4, 3), dtype=torch.float64)
 
-    result = fit(core, data, alpha=0.1, lr=0.0, max_iter=10, tol=1e-6, patience=3)
+    result = fit(core, data, optimizer="adam", alpha=0.1, lr=0.0, max_iter=10, tol=1e-6, patience=3)
 
     # Iteration 1 establishes the baseline, then three unchanged objectives
     # satisfy the tolerance on iterations 2, 3, and 4.
@@ -45,7 +46,7 @@ def test_patience_one_reproduces_the_previous_one_hit_rule() -> None:
     core = Core(4, 3, 2)
     data = torch.zeros((4, 3), dtype=torch.float64)
 
-    result = fit(core, data, alpha=0.1, lr=0.0, max_iter=10, tol=1e-6, patience=1)
+    result = fit(core, data, optimizer="adam", alpha=0.1, lr=0.0, max_iter=10, tol=1e-6, patience=1)
 
     assert result.converged is True
     assert result.n_iter == 2
@@ -74,6 +75,7 @@ def test_energy_gradient_rule_uses_the_objective_gradient(gradient: str, alpha: 
     result = fit(
         core,
         data,
+        optimizer="adam",
         alpha=alpha,
         gradient=gradient,  # type: ignore[arg-type]
         lr=0.0,
@@ -91,6 +93,7 @@ def test_energy_gradient_rule_respects_patience() -> None:
     result = fit(
         Core(4, 3, 2),
         _binary(4, 3),
+        optimizer="adam",
         alpha=0.0,
         lr=0.0,
         max_iter=5,
@@ -126,22 +129,32 @@ def test_sgd_analytic_and_autograd_paths_are_bit_identical(alpha: float) -> None
     assert torch.equal(fitted[0][1], fitted[1][1])
 
 
-def test_default_optimizer_remains_bit_identical_to_explicit_adam() -> None:
-    assert SiGMoiD(n_components=2).optimizer == "adam"
-    assert SiGMoiDSelector([2]).optimizer == "adam"
+def test_default_optimizer_remains_bit_identical_to_explicit_squarem() -> None:
+    assert SiGMoiD(n_components=2).optimizer == "squarem"
+    assert SiGMoiD(n_components=2).fit_intercept is True
+    assert SiGMoiDSelector([2]).optimizer == "squarem"
+    assert SiGMoiDSelector([2]).fit_intercept is True
     assert SiGMoiDSelector([2]).patience == 100
     assert SiGMoiD(n_components=2).stopping_rule == "objective"
     assert SiGMoiDSelector([2]).stopping_rule == "objective"
     data = _binary()
     fitted = []
-    for kwargs in ({}, {"optimizer": "adam"}):
+    for kwargs in ({}, {"optimizer": "squarem"}):
         torch.manual_seed(1)
-        core = Core(n_samples=12, n_features=8, n_components=3)
-        fit(core, data, lr=0.01, max_iter=20, tol=0.0, **kwargs)  # type: ignore[arg-type]
-        fitted.append((core.beta.detach().clone(), core.energy.detach().clone()))
+        core = Core(n_samples=12, n_features=8, n_components=3, fit_intercept=True)
+        fit(core, data, max_iter=20, tol=0.0, **kwargs)  # type: ignore[arg-type]
+        assert core.intercept is not None
+        fitted.append(
+            (
+                core.beta.detach().clone(),
+                core.energy.detach().clone(),
+                core.intercept.detach().clone(),
+            )
+        )
 
     assert torch.equal(fitted[0][0], fitted[1][0])
     assert torch.equal(fitted[0][1], fitted[1][1])
+    assert torch.equal(fitted[0][2], fitted[1][2])
 
 
 def test_unknown_optimizer_is_rejected_during_fit_not_construction() -> None:
@@ -204,6 +217,7 @@ def test_selector_propagates_the_energy_gradient_stopping_rule() -> None:
             max_iter=2,
             tol=1e9,
             patience=1,
+            optimizer="adam",
             stopping_rule="energy_gradient",
             random_state=0,
         ).fit(_binary())
@@ -246,8 +260,11 @@ def test_divergent_selection_identifies_the_failed_job() -> None:
         ).fit(_binary(40, 24))
 
 
-@pytest.mark.parametrize("stopping_rule", ["objective", "energy_gradient"])
-def test_unobserved_fit_matches_every_iteration_history(stopping_rule) -> None:
+@pytest.mark.parametrize(
+    ("optimizer", "stopping_rule"),
+    [("squarem", "objective"), ("adam", "objective"), ("adam", "energy_gradient")],
+)
+def test_unobserved_fit_matches_every_iteration_history(optimizer, stopping_rule) -> None:
     from binaria import History
 
     data = _binary()
@@ -257,6 +274,7 @@ def test_unobserved_fit_matches_every_iteration_history(stopping_rule) -> None:
         result = fit(
             core,
             data,
+            optimizer=optimizer,
             alpha=0.0,
             max_iter=20,
             stopping_rule=stopping_rule,
@@ -309,7 +327,16 @@ def test_shared_inference_matches_original_objective_stopping(dtype) -> None:
     from binaria._optim import make_optimizer
 
     data = _binary().to(dtype)
-    model = SiGMoiD(3, max_iter=20, tol=0.01, patience=2, dtype=dtype, random_state=0).fit(data)
+    model = SiGMoiD(
+        3,
+        optimizer="adam",
+        fit_intercept=False,
+        max_iter=20,
+        tol=0.01,
+        patience=2,
+        dtype=dtype,
+        random_state=0,
+    ).fit(data)
     core = Core(
         12, 8, 3, beta=torch.zeros(12, 3, dtype=dtype), energy=model._core.energy.detach().clone()
     )
@@ -326,3 +353,191 @@ def test_shared_inference_matches_original_objective_stopping(dtype) -> None:
             break
     actual = model.transform(data, output="torch")
     assert torch.equal(actual, core.beta)
+
+
+def test_squarem_rejects_energy_gradient_stopping_rule() -> None:
+    data = _binary()
+    with pytest.raises(ValueError, match="objective stopping"):
+        fit(Core(12, 8, 2), data, optimizer="squarem", stopping_rule="energy_gradient")
+    with pytest.raises(ValueError, match="objective stopping"):
+        SiGMoiD(2, optimizer="squarem", stopping_rule="energy_gradient").fit(data)
+
+
+@pytest.mark.parametrize("fit_intercept", [False, True])
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("trainable", ["joint", "beta"])
+def test_squarem_is_monotonically_ascending(
+    fit_intercept: bool, masked: bool, trainable: str
+) -> None:
+    from binaria import History
+    from binaria._core import empirical_intercept
+    from binaria.selection import make_block_mask
+
+    generator = torch.Generator().manual_seed(3)
+    beta_true = torch.randn(36, 3, dtype=torch.float64, generator=generator)
+    energy_true = torch.randn(3, 24, dtype=torch.float64, generator=generator)
+    data = torch.bernoulli(torch.sigmoid(-(beta_true @ energy_true)), generator=generator)
+    mask = make_block_mask(36, 24, seed=2)[0] if masked else None
+    intercept = empirical_intercept(data, mask=mask) if fit_intercept else None
+    core = Core(
+        36,
+        24,
+        3,
+        generator=torch.Generator().manual_seed(5),
+        fit_intercept=fit_intercept,
+        intercept=intercept,
+    )
+    if trainable == "beta":
+        with torch.no_grad():
+            core.beta.zero_()
+    frozen_energy = core.energy.detach().clone()
+    frozen_intercept = core.intercept.detach().clone() if core.intercept is not None else None
+
+    history = History(diagnostics=True)
+    with torch.no_grad():
+        initial_obj = (
+            core.log_likelihood(data, mask=mask)
+            - 0.3 * core.l2_penalty()
+            - core.intercept_penalty()
+        ).item()
+
+    fit(
+        core,
+        data,
+        optimizer="squarem",
+        alpha=0.3,
+        mask=mask,
+        trainable=trainable,  # type: ignore[arg-type]
+        max_iter=30,
+        tol=0.0,
+        callbacks=[history],
+    )
+
+    objectives = [initial_obj, *history.objective]
+    assert all(b >= a - 1e-10 for a, b in pairwise(objectives))
+    assert objectives[-1] > initial_obj
+    if trainable == "beta":
+        assert torch.equal(core.energy, frozen_energy)
+        if frozen_intercept is not None:
+            assert core.intercept is not None
+            assert torch.equal(core.intercept, frozen_intercept)
+
+
+@pytest.mark.parametrize("fit_intercept", [False, True])
+def test_squarem_converges_in_float32(fit_intercept: bool) -> None:
+    generator = torch.Generator().manual_seed(11)
+    beta_true = torch.randn(60, 3, dtype=torch.float32, generator=generator)
+    energy_true = torch.randn(3, 30, dtype=torch.float32, generator=generator)
+    data = torch.bernoulli(torch.sigmoid(-(beta_true @ energy_true)), generator=generator)
+
+    model = SiGMoiD(
+        3,
+        optimizer="squarem",
+        fit_intercept=fit_intercept,
+        alpha=0.3,
+        dtype=torch.float32,
+        patience=10,
+        max_iter=500,
+        random_state=0,
+    ).fit(data)
+
+    assert model.converged_ is True
+    assert model.n_iter_ < model.max_iter
+    assert model._core.beta.dtype == torch.float32
+    assert model._core.energy.dtype == torch.float32
+    if fit_intercept:
+        assert model._core.intercept is not None
+        assert model._core.intercept.dtype == torch.float32
+
+
+@pytest.mark.parametrize("fit_intercept", [False, True])
+def test_squarem_agrees_with_adam_on_objective_and_subspace(fit_intercept: bool) -> None:
+    from binaria.canonical import subspace_distance
+
+    generator = torch.Generator().manual_seed(19)
+    beta_true = torch.randn(60, 3, dtype=torch.float64, generator=generator)
+    energy_true = torch.randn(3, 30, dtype=torch.float64, generator=generator)
+    bias_true = torch.randn(30, dtype=torch.float64, generator=generator) * 0.5
+    logits_true = -(beta_true @ energy_true) + (bias_true if fit_intercept else 0.0)
+    data = torch.bernoulli(torch.sigmoid(logits_true), generator=generator)
+
+    sq = SiGMoiD(
+        3,
+        optimizer="squarem",
+        fit_intercept=fit_intercept,
+        alpha=0.5,
+        tol=1e-9,
+        patience=10,
+        max_iter=1000,
+        random_state=0,
+    ).fit(data)
+    ad = SiGMoiD(
+        3,
+        optimizer="adam",
+        learning_rate=0.05,
+        fit_intercept=fit_intercept,
+        alpha=0.5,
+        tol=1e-9,
+        patience=20,
+        max_iter=4000,
+        random_state=0,
+    ).fit(data)
+
+    with torch.no_grad():
+        sq_obj = (
+            sq._core.log_likelihood(data)
+            - 0.5 * sq._core.l2_penalty()
+            - sq._core.intercept_penalty()
+        ).item()
+        ad_obj = (
+            ad._core.log_likelihood(data)
+            - 0.5 * ad._core.l2_penalty()
+            - ad._core.intercept_penalty()
+        ).item()
+
+    assert sq.converged_ is True
+    assert ad.converged_ is True
+    assert sq_obj == pytest.approx(ad_obj, rel=1e-5, abs=1e-4)
+    assert subspace_distance(sq.embedding_, ad.embedding_) < 1e-3
+    assert subspace_distance(sq.components_.T, ad.components_.T) < 1e-3
+    if fit_intercept:
+        assert sq.intercept_ is not None and ad.intercept_ is not None
+        assert torch.allclose(
+            torch.as_tensor(sq.intercept_), torch.as_tensor(ad.intercept_), atol=1e-3, rtol=1e-3
+        )
+
+
+@pytest.mark.parametrize("optimizer", ["adam", "sgd"])
+@pytest.mark.parametrize("masked", [False, True])
+def test_intercept_analytic_and_autograd_paths_agree(optimizer: str, masked: bool) -> None:
+    from binaria._core import empirical_intercept
+    from binaria.selection import make_block_mask
+
+    data = _binary(20, 12)
+    mask = make_block_mask(20, 12, seed=0)[0] if masked else None
+    init_intercept = empirical_intercept(data, mask=mask)
+    fitted = []
+    for gradient in ("analytic", "autograd"):
+        torch.manual_seed(1)
+        core = Core(20, 12, 3, fit_intercept=True, intercept=init_intercept.clone())
+        fit(
+            core,
+            data,
+            mask=mask,
+            optimizer=optimizer,  # type: ignore[arg-type]
+            gradient=gradient,  # type: ignore[arg-type]
+            alpha=0.2,
+            lr=1e-2 if optimizer == "adam" else 1e-4,
+            max_iter=20,
+            tol=0.0,
+        )
+        assert core.intercept is not None
+        fitted.append(
+            (
+                core.beta.detach().clone(),
+                core.energy.detach().clone(),
+                core.intercept.detach().clone(),
+            )
+        )
+    for idx in range(3):
+        assert torch.allclose(fitted[0][idx], fitted[1][idx], atol=1e-12, rtol=1e-12)

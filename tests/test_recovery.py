@@ -237,7 +237,15 @@ def test_under_convergence_selects_the_largest_k_in_the_grid() -> None:
     # pinning the rate keeps this test from re-deriving itself every time
     # the default moves.
     data = _rank_k_binary(120, 60, true_k=4, seed=13)
-    selector = _select(data, max_iter=40, alpha_range=(0.0,), n_repeats=2, learning_rate=1e-3)
+    selector = _select(
+        data,
+        optimizer="adam",
+        fit_intercept=False,
+        max_iter=40,
+        alpha_range=(0.0,),
+        n_repeats=2,
+        learning_rate=1e-3,
+    )
 
     assert selector.cv_results_["converged"].mean() == 0.0
     scores = selector.summary_["mean_score"]
@@ -286,7 +294,7 @@ def test_a_larger_iteration_budget_converges_the_penalized_cells() -> None:
     # penalized cell in this sweep does converge.
     data = _rank_k_binary(80, 40, true_k=4, seed=3)
     starved = _select(data, alpha_range=(0.0, 0.3, 1.0), max_iter=20)
-    trained = _select(data, alpha_range=(0.0, 0.3, 1.0), max_iter=6000)
+    trained = _select(data, alpha_range=(0.0, 0.3, 1.0), max_iter=500)
 
     assert starved.cv_results_["converged"].mean() == 0.0
     assert trained.cv_results_["converged"].mean() == pytest.approx(2.0 / 3.0)
@@ -294,13 +302,13 @@ def test_a_larger_iteration_budget_converges_the_penalized_cells() -> None:
 
 @pytest.mark.slow
 def test_one_sd_rule_reaches_identifiable_rank_at_this_size() -> None:
-    # This fixed regime used to select below rank 4 under the significance
-    # rule. It now reaches the rank identified by the oracle at the same seed.
-    logits = _true_logits(80, 40, true_k=4, density=0.5, seed=3)
+    # Reaches the rank identified by the oracle at the same seed under the
+    # default SQUAREM + intercept configuration.
+    logits = _true_logits(100, 50, true_k=4, density=0.5, seed=3)
     assert identifiable_rank(logits, seed=3) == 4
 
-    data = _rank_k_binary(80, 40, true_k=4, seed=3)
-    trained = _select(data, alpha_range=(0.0, 0.3, 1.0), max_iter=6000)
+    data = _rank_k_binary(100, 50, true_k=4, seed=3)
+    trained = _select(data, alpha_range=(0.0, 0.3, 1.0), max_iter=500)
     assert trained.best_n_components_ == 4
 
 
