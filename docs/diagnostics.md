@@ -76,11 +76,13 @@ beta-only refits.
 With `diagnostics=True`, `History` records:
 
 - `log_likelihood`: unpenalized training log-likelihood.
-- `objective`: `log_likelihood - alpha * l2_penalty`, the quantity optimized
-  and monitored for convergence.
+- `objective`: `log_likelihood - alpha * l2_penalty` (minus the fixed Jeffreys
+  intercept penalty when `fit_intercept=True`), the quantity optimized and
+  monitored for convergence.
 - `l2_penalty`: `||beta||_F^2 + ||energy||_F^2`, before multiplying by
   `alpha`.
-- `max_abs_logit`: maximum of `|-(beta @ energy)|`.
+- `max_abs_logit`: maximum of `|-(beta @ energy) + intercept|` (or
+  `|-(beta @ energy)|` when `fit_intercept=False`).
 - `beta_norm`, `energy_norm`, and `factor_norm`: the two Frobenius norms and
   their joint norm.
 - `saturation_fraction[t]`: fraction of fitted probabilities below `t` or

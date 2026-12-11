@@ -31,7 +31,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-__all__ = ["CanonicalFactors", "canonicalize"]
+__all__ = ["CanonicalFactors", "canonicalize", "subspace_distance"]
 
 
 @dataclass(frozen=True)
@@ -172,6 +172,22 @@ def canonicalize(
     )
 
 
+def _orthonormal_basis(matrix: np.ndarray) -> np.ndarray:
+    arr = np.asarray(matrix, dtype=np.float64)
+    if arr.ndim != 2:
+        raise ValueError(f"expected 2-D factors, got {arr.ndim}-D")
+    if min(arr.shape) < 1:
+        raise ValueError("factors must have nonempty dimensions")
+    if not np.isfinite(arr).all():
+        raise ValueError("factors must contain only finite values")
+    left_vectors, values, _ = np.linalg.svd(arr, full_matrices=False)
+    if values[0] == 0.0:
+        return left_vectors[:, :0]
+    tol = max(arr.shape) * np.finfo(np.float64).eps * values[0]
+    rank = int(np.count_nonzero(values > tol))
+    return left_vectors[:, :rank]
+
+
 def subspace_distance(left: np.ndarray, right: np.ndarray) -> float:
     """
     How far apart two embeddings are, ignoring the rotation between them.
@@ -183,7 +199,8 @@ def subspace_distance(left: np.ndarray, right: np.ndarray) -> float:
     make them line up.
 
     Returns the largest principal angle between the column spaces, in
-    radians: 0 for identical subspaces, ``pi/2`` for orthogonal ones.
+    radians: 0 for identical subspaces, ``pi/2`` for orthogonal ones or
+    subspaces of different numerical rank.
 
     Accurate to about ``sqrt(eps)``, i.e. ~1e-8, near zero. That is
     inherent to recovering a small angle through ``arccos``: if the cosine
@@ -192,8 +209,17 @@ def subspace_distance(left: np.ndarray, right: np.ndarray) -> float:
     therefore report ~1e-8 rather than exactly 0 -- compare against a
     tolerance, not against zero.
     """
-    left_basis = np.linalg.qr(np.asarray(left, dtype=np.float64))[0]
-    right_basis = np.linalg.qr(np.asarray(right, dtype=np.float64))[0]
+    left_basis = _orthonormal_basis(left)
+    right_basis = _orthonormal_basis(right)
+    if left_basis.shape[0] != right_basis.shape[0]:
+        raise ValueError(
+            f"row counts must match: left has {left_basis.shape[0]}, "
+            f"right has {right_basis.shape[0]}"
+        )
+    if left_basis.shape[1] != right_basis.shape[1]:
+        return math.pi / 2
+    if left_basis.shape[1] == 0:
+        return 0.0
     # Singular values of the basis overlap are the cosines of the principal
     # angles; clipping guards the arccos against 1 + 1e-16.
     cosines = np.linalg.svd(left_basis.T @ right_basis, compute_uv=False)

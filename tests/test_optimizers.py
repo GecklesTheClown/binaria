@@ -541,3 +541,139 @@ def test_intercept_analytic_and_autograd_paths_agree(optimizer: str, masked: boo
         )
     for idx in range(3):
         assert torch.allclose(fitted[0][idx], fitted[1][idx], atol=1e-12, rtol=1e-12)
+
+
+def test_squarem_float32_unpenalized_stays_monotone_and_finite() -> None:
+    import numpy as np
+
+    from binaria import History
+
+    rng = np.random.default_rng(0)
+    separable = (np.outer(rng.normal(size=40), rng.normal(size=20)) > 0).astype(np.float32)
+    model_sep = SiGMoiD(
+        n_components=4,
+        alpha=0.0,
+        dtype=torch.float32,
+        max_iter=100,
+        random_state=0,
+        callbacks=[History(diagnostics=True)],
+    ).fit(separable)
+    assert np.isfinite(model_sep.embedding_).all()
+    assert np.isfinite(model_sep.components_).all()
+    assert model_sep.log_likelihood_ > -5.0
+    assert all(b >= a - 1e-6 for a, b in pairwise(model_sep.history_.objective))
+
+    block = np.block(
+        [[np.ones((6, 4)), np.zeros((6, 4))], [np.zeros((6, 4)), np.ones((6, 4))]]
+    ).astype(np.float32)
+    model_block = SiGMoiD(
+        n_components=3,
+        alpha=0.0,
+        dtype=torch.float32,
+        max_iter=300,
+        random_state=0,
+        callbacks=[History(diagnostics=True)],
+    ).fit(block)
+    assert np.isfinite(model_block.embedding_).all()
+    assert model_block.log_likelihood_ > -5.0
+    assert all(b >= a - 1e-6 for a, b in pairwise(model_block.history_.objective))
+
+
+def test_squarem_speculative_jump_linalg_error_falls_back_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import binaria._optim as optim
+
+    real_mm_step = optim._mm_step
+    calls = 0
+
+    def flaky_jump(*args, **kwargs):  # type: ignore[no-untyped-def]
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise torch.linalg.LinAlgError("simulated singular extrapolation")  # type: ignore[attr-defined]
+        return real_mm_step(*args, **kwargs)
+
+    monkeypatch.setattr(optim, "_mm_step", flaky_jump)
+    data = _binary(20, 12)
+    core = Core(20, 12, 3, generator=torch.Generator().manual_seed(0), fit_intercept=True)
+    result = fit(core, data, optimizer="squarem", alpha=0.3, max_iter=3, tol=0.0)
+    assert result.n_iter == 3
+    assert calls >= 3
+    assert torch.isfinite(core.beta).all()
+    assert torch.isfinite(core.energy).all()
+
+
+def test_analytic_intercept_computes_forward_pass_once_per_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = _binary(20, 12)
+    core = Core(20, 12, 3, generator=torch.Generator().manual_seed(0), fit_intercept=True)
+    forward_calls = 0
+    original_forward = Core.forward
+
+    def counting_forward(self: Core) -> torch.Tensor:
+        nonlocal forward_calls
+        forward_calls += 1
+        return original_forward(self)
+
+    monkeypatch.setattr(Core, "forward", counting_forward)
+    fit(
+        core,
+        data,
+        optimizer="adam",
+        gradient="analytic",
+        alpha=0.0,
+        lr=1e-2,
+        max_iter=5,
+        tol=0.0,
+    )
+    # 5 iterations (1 forward each for analytic gradient) + 1 final log_likelihood check.
+    assert forward_calls == 6
+
+
+def test_squarem_frozen_energy_cholesky_matches_dense_solve(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import binaria._optim as optim
+
+    data = _binary(20, 12)
+    model = SiGMoiD(3, optimizer="squarem", alpha=0.3, max_iter=30, random_state=0).fit(data)
+
+    # Single _mm_step agrees to machine precision (~1 ULP).
+    e64 = model._core.energy.detach().to(torch.float64)
+    chol = torch.linalg.cholesky(e64 @ e64.T + 2.4 * torch.eye(3, dtype=torch.float64))
+    b0 = torch.zeros(6, 3, dtype=torch.float64)
+    b_chol, _, _ = optim._mm_step(
+        b0,
+        model._core.energy.detach(),
+        model._core.intercept.detach() if model._core.intercept is not None else None,
+        data[:6],
+        mask=None,
+        alpha=0.3,
+        trainable="beta",
+        e64_frozen=e64,
+        gram_e_cholesky=chol,
+    )
+    b_lu, _, _ = optim._mm_step(
+        b0,
+        model._core.energy.detach(),
+        model._core.intercept.detach() if model._core.intercept is not None else None,
+        data[:6],
+        mask=None,
+        alpha=0.3,
+        trainable="beta",
+    )
+    assert torch.allclose(b_chol, b_lu, atol=1e-14, rtol=1e-14)
+
+    # End-to-end SQUAREM transform agrees closely across the full trajectory.
+    cholesky_result = model.transform(data[:6], output="torch")
+    real_mm_step = optim._mm_step
+
+    def without_cholesky(*args, **kwargs):  # type: ignore[no-untyped-def]
+        kwargs["gram_e_cholesky"] = None
+        return real_mm_step(*args, **kwargs)
+
+    monkeypatch.setattr(optim, "_mm_step", without_cholesky)
+    dense_result = model.transform(data[:6], output="torch")
+    assert torch.allclose(cholesky_result, dense_result, atol=1e-7, rtol=1e-7)

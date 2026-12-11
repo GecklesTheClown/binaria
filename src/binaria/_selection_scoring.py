@@ -154,23 +154,18 @@ def _best_index(scores: Sequence[float], *, greater_is_better: bool) -> int:
 def _select_by_score(
     scores: dict[tuple[int, float], list[float]],
     criterion: _Criterion,
-) -> tuple[tuple[int, float], list[tuple[int, float]], float]:
+) -> tuple[tuple[int, float], float]:
     """
-    Rank by mean score; for held-out likelihood retain cells within one
-    population standard deviation of the leading cell's repeated scores.
-    Information criteria retain only cells with the best mean score.
+    Select the cell with the best mean score according to ``criterion``.
+
+    Exact ties are broken deterministically by smallest ``n_components``,
+    then largest ``alpha``.
     """
     cells = list(scores)
     if any(not np.isfinite(values).all() for values in scores.values()):
         raise FloatingPointError("Cannot rank nonfinite selection scores")
     means = [float(np.mean(scores[cell])) for cell in cells]
-    leader_index = _best_index(means, greater_is_better=criterion.greater_is_better)
-    leader = cells[leader_index]
-    spread = float(np.std(scores[leader])) if criterion.requires_masking else 0.0
-    threshold = means[leader_index] + (-spread if criterion.greater_is_better else spread)
-    eligible = [
-        cell
-        for cell, mean in zip(cells, means, strict=True)
-        if (mean >= threshold if criterion.greater_is_better else mean <= threshold)
-    ]
-    return leader, eligible, threshold
+    best_mean = means[_best_index(means, greater_is_better=criterion.greater_is_better)]
+    tied = [cell for cell, mean in zip(cells, means, strict=True) if mean == best_mean]
+    best_cell = min(tied, key=lambda cell: (cell[0], -cell[1]))
+    return best_cell, best_mean

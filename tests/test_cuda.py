@@ -131,3 +131,37 @@ def test_cuda_squarem_float32_converges_with_intercept() -> None:
     assert transformed.device.type == "cuda"
     assert transformed.dtype == torch.float32
     assert torch.isfinite(transformed).all()
+
+
+def test_cuda_checkpoint_refuses_cpu_resume_and_records_cuda_in_audit(tmp_path) -> None:
+    data = np.random.default_rng(15).integers(0, 2, (20, 12))
+    path = tmp_path / "gpu-sweep.ckpt"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        with MultiGPUExecutor(devices=["cuda:0"]) as pool:
+            selector = SiGMoiDSelector(
+                [2, 3],
+                alpha_range=(0.3,),
+                n_repeats=2,
+                max_iter=10,
+                random_state=0,
+                executor=pool,
+                checkpoint=path,
+                audit=True,
+            ).fit(data)
+    assert selector.audit_trail_["settings"]["device"] == "cuda"
+
+    state = torch.load(path, weights_only=True)
+    assert state["fingerprint"]["device"] == "cuda"
+    state["rows"] = state["rows"][:2]
+    torch.save(state, path)
+
+    with pytest.raises(ValueError, match="different sweep"):
+        SiGMoiDSelector(
+            [2, 3],
+            alpha_range=(0.3,),
+            n_repeats=2,
+            max_iter=10,
+            random_state=0,
+            checkpoint=path,
+        ).fit(data)

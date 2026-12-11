@@ -114,7 +114,7 @@ def test_parallel_sweep_is_bit_identical_to_serial() -> None:
 
     assert serial.best_n_components_ == parallel.best_n_components_
     assert serial.best_alpha_ == parallel.best_alpha_
-    assert serial.selection_rule_ == parallel.selection_rule_
+    assert serial.best_score_ == parallel.best_score_
     assert serial.n_repeats_ == parallel.n_repeats_
 
 
@@ -172,3 +172,58 @@ def test_custom_map_only_executor_remains_supported() -> None:
             return [fn(job) for job in jobs]
 
     assert list(_iter_results(CustomExecutor(), _double, [3, 1, 2])) == [(0, 6), (1, 2), (2, 4)]
+
+
+def _fail_on_target(job: tuple[int, str]) -> int:
+    from pathlib import Path
+
+    index, marker_dir = job
+    (Path(marker_dir) / f"started-{index}").touch()
+    if index == 1:
+        raise RuntimeError("worker boom")
+    return index * 10
+
+
+def test_parallel_failure_preserves_batch_success_without_submitting_extra_jobs(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import Future
+
+    import binaria.executors as executors
+
+    # Deterministic check: when wait() returns a batch containing both a
+    # succeeded future and a failed future, the succeeded result is yielded
+    # and no replacement job is submitted before raising the failure.
+    submitted: list[int] = []
+
+    class FakePool:
+        def submit(self, fn, job):  # type: ignore[no-untyped-def]
+            del fn
+            submitted.append(job)
+            future: Future[int] = Future()
+            if job == 1:
+                future.set_exception(RuntimeError("batch boom"))
+            else:
+                future.set_result(job * 10)
+            return future
+
+    pool = MultiGPUExecutor(devices=["cpu"])
+    monkeypatch.setattr(pool, "_ensure_pool", lambda: FakePool())
+    monkeypatch.setattr(executors, "wait", lambda pending, **_: (set(pending), set()))
+
+    stream = pool._iter_completed(_double, [0, 1, 2, 3])
+    assert next(stream) == (0, 0)
+    with pytest.raises(RuntimeError, match="batch boom"):
+        next(stream)
+    # Initial window for 1 device is 2 jobs (0 and 1); job 2 must never be submitted.
+    assert submitted == [0, 1]
+
+    # End-to-end check with real spawned worker processes.
+    delivered: list[tuple[int, int]] = []
+    with MultiGPUExecutor(devices=["cpu", "cpu"]) as real_pool:
+        with pytest.raises(RuntimeError, match="worker boom"):
+            for item in real_pool._iter_completed(
+                _fail_on_target, [(index, str(tmp_path)) for index in range(6)]
+            ):
+                delivered.append(item)
+    assert all(index != 1 for index, _ in delivered)

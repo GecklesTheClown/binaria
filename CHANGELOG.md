@@ -27,9 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Held-out selection now ranks mean per-entry likelihood and selects the
-  smallest `k` within one standard deviation of the best mean; paired tests
-  and their `test`/`fdr` options were removed. AIC/BIC remain available.
+- Model selection now selects directly by best mean score across repeats
+  (maximum mean held-out log-likelihood by default, or minimum mean AIC/BIC);
+  paired tests, the one-SD parsimony rule, and their `test`/`fdr`/window
+  outputs were removed, and `n_repeats >= 1` is allowed for all criteria.
 - Restricted model-selection criteria to the three implemented names instead
   of exposing a criterion object that could not supply custom scoring logic.
 - Canonicalization uses reduced QR and a compact SVD instead of a dense product SVD.

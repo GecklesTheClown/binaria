@@ -15,6 +15,8 @@ OptimizerName = Literal["adam", "sgd", "squarem"]
 StoppingRule = Literal["objective", "energy_gradient"]
 
 _SQUAREM_GAMMA_MAX = 50.0
+# PyTorch exposes torch.linalg.LinAlgError at runtime without listing it in stubs.
+_LINALG_ERROR: type[Exception] = torch.linalg.LinAlgError  # type: ignore[attr-defined]
 
 
 class _NullOptimizer:
@@ -89,6 +91,8 @@ def _mm_step(
     mask: torch.Tensor | None,
     alpha: float,
     trainable: Literal["joint", "beta"],
+    e64_frozen: torch.Tensor | None = None,
+    gram_e_cholesky: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     # shortcut: materializes S x I working matrix; chunk rows if S*I exceeds VRAM
     prod = beta @ energy
@@ -109,21 +113,27 @@ def _mm_step(
     else:
         mu_new = intercept
 
-    w = -z if mu_new is None else mu_new - z
+    w64 = (-z if mu_new is None else mu_new - z).to(torch.float64)
+    e64 = e64_frozen if e64_frozen is not None else energy.to(torch.float64)
+    rhs_b = (w64 @ e64.T).T
 
     k = energy.shape[0]
     reg = 8.0 * alpha if alpha > 0.0 else 1e-8
-    eye = torch.eye(k, dtype=torch.float64, device=data.device)
+    eye: torch.Tensor | None = None
 
-    e64 = energy.to(torch.float64)
-    gram_e = e64 @ e64.T + reg * eye
-    rhs_b = (w @ energy.T).to(torch.float64).T
-    beta_new = torch.linalg.solve(gram_e, rhs_b).T.to(data.dtype)
+    if gram_e_cholesky is not None:
+        beta_new = torch.cholesky_solve(rhs_b, gram_e_cholesky).T.to(data.dtype)
+    else:
+        eye = torch.eye(k, dtype=torch.float64, device=data.device)
+        gram_e = e64 @ e64.T + reg * eye
+        beta_new = torch.linalg.solve(gram_e, rhs_b).T.to(data.dtype)
 
     if trainable == "joint":
+        if eye is None:
+            eye = torch.eye(k, dtype=torch.float64, device=data.device)
         b64 = beta_new.to(torch.float64)
         gram_b = b64.T @ b64 + reg * eye
-        rhs_e = (beta_new.T @ w).to(torch.float64)
+        rhs_e = b64.T @ w64
         energy_new = torch.linalg.solve(gram_b, rhs_e).to(data.dtype)
     else:
         energy_new = energy
@@ -180,17 +190,65 @@ def _fit_squarem(
     n_iter = 0
     started_at = time.perf_counter()
 
+    e64_frozen: torch.Tensor | None = None
+    gram_e_cholesky: torch.Tensor | None = None
+    if trainable == "beta":
+        e64_frozen = core.energy.detach().to(torch.float64)
+        k = e64_frozen.shape[0]
+        reg = 8.0 * alpha if alpha > 0.0 else 1e-8
+        eye = torch.eye(k, dtype=torch.float64, device=data.device)
+        try:
+            gram_e_cholesky = torch.linalg.cholesky(e64_frozen @ e64_frozen.T + reg * eye)
+        except _LINALG_ERROR:
+            gram_e_cholesky = None
+
+    prev_ll, prev_l2, prev_obj = _penalized_objective_f64(
+        core.beta.detach(),
+        core.energy.detach(),
+        core.intercept.detach() if core.intercept is not None else None,
+        data,
+        mask=mask,
+        alpha=alpha,
+    )
+    if not math.isfinite(prev_obj):
+        raise FloatingPointError(
+            f"Nonfinite initial objective or parameters; optimizer='squarem', alpha={alpha}. "
+            "Try float64."
+        )
+
     for n_iter in range(1, max_iter + 1):
         beta0 = core.beta.detach()
         energy0 = core.energy.detach()
         mu0 = core.intercept.detach() if core.intercept is not None else None
 
-        beta1, energy1, mu1 = _mm_step(
-            beta0, energy0, mu0, data, mask=mask, alpha=alpha, trainable=trainable
-        )
-        beta2, energy2, mu2 = _mm_step(
-            beta1, energy1, mu1, data, mask=mask, alpha=alpha, trainable=trainable
-        )
+        try:
+            beta1, energy1, mu1 = _mm_step(
+                beta0,
+                energy0,
+                mu0,
+                data,
+                mask=mask,
+                alpha=alpha,
+                trainable=trainable,
+                e64_frozen=e64_frozen,
+                gram_e_cholesky=gram_e_cholesky,
+            )
+            beta2, energy2, mu2 = _mm_step(
+                beta1,
+                energy1,
+                mu1,
+                data,
+                mask=mask,
+                alpha=alpha,
+                trainable=trainable,
+                e64_frozen=e64_frozen,
+                gram_e_cholesky=gram_e_cholesky,
+            )
+        except _LINALG_ERROR as exc:
+            raise FloatingPointError(
+                f"Singular normal equations at iteration {n_iter}; "
+                f"optimizer='squarem', alpha={alpha}. Try float64 or positive alpha."
+            ) from exc
 
         r_beta = beta1 - beta0
         v_beta = (beta2 - beta1) - r_beta
@@ -218,8 +276,19 @@ def _fit_squarem(
         ll2, l2_2, obj2 = _penalized_objective_f64(
             beta2, energy2, mu2, data, mask=mask, alpha=alpha
         )
-        accepted_beta, accepted_energy, accepted_mu = beta2, energy2, mu2
-        current_ll, penalty, current_objective = ll2, l2_2, obj2
+        if math.isfinite(obj2) and obj2 >= prev_obj:
+            accepted_beta, accepted_energy, accepted_mu = beta2, energy2, mu2
+            current_ll, penalty, current_objective = ll2, l2_2, obj2
+        else:
+            ll1, l2_1, obj1 = _penalized_objective_f64(
+                beta1, energy1, mu1, data, mask=mask, alpha=alpha
+            )
+            if math.isfinite(obj1) and obj1 >= prev_obj:
+                accepted_beta, accepted_energy, accepted_mu = beta1, energy1, mu1
+                current_ll, penalty, current_objective = ll1, l2_1, obj1
+            else:
+                accepted_beta, accepted_energy, accepted_mu = beta0, energy0, mu0
+                current_ll, penalty, current_objective = prev_ll, prev_l2, prev_obj
 
         if v_norm > 0.0 and r_norm > 0.0 and math.isfinite(r_norm) and math.isfinite(v_norm):
             gamma = -min(max(r_norm / v_norm, 1.0), _SQUAREM_GAMMA_MAX)
@@ -233,21 +302,34 @@ def _fit_squarem(
                 )
             else:
                 energy_p, mu_p = energy0, mu0
-            beta_cand, energy_cand, mu_cand = _mm_step(
-                beta_p, energy_p, mu_p, data, mask=mask, alpha=alpha, trainable=trainable
-            )
-            ll_c, l2_c, obj_c = _penalized_objective_f64(
-                beta_cand, energy_cand, mu_cand, data, mask=mask, alpha=alpha
-            )
-            if math.isfinite(obj_c) and obj_c >= obj2:
-                accepted_beta, accepted_energy, accepted_mu = beta_cand, energy_cand, mu_cand
-                current_ll, penalty, current_objective = ll_c, l2_c, obj_c
+            try:
+                beta_cand, energy_cand, mu_cand = _mm_step(
+                    beta_p,
+                    energy_p,
+                    mu_p,
+                    data,
+                    mask=mask,
+                    alpha=alpha,
+                    trainable=trainable,
+                    e64_frozen=e64_frozen,
+                    gram_e_cholesky=gram_e_cholesky,
+                )
+            except _LINALG_ERROR:
+                pass
+            else:
+                ll_c, l2_c, obj_c = _penalized_objective_f64(
+                    beta_cand, energy_cand, mu_cand, data, mask=mask, alpha=alpha
+                )
+                if math.isfinite(obj_c) and obj_c >= current_objective:
+                    accepted_beta, accepted_energy, accepted_mu = beta_cand, energy_cand, mu_cand
+                    current_ll, penalty, current_objective = ll_c, l2_c, obj_c
 
         core.beta.copy_(accepted_beta)
         if trainable == "joint":
             core.energy.copy_(accepted_energy)
             if core.intercept is not None and accepted_mu is not None:
                 core.intercept.copy_(accepted_mu)
+        prev_ll, prev_l2, prev_obj = current_ll, penalty, current_objective
 
         if not math.isfinite(current_objective):
             raise FloatingPointError(
@@ -306,7 +388,6 @@ def fit(
     lr: float = 0.1,
     optimizer: OptimizerName = "squarem",
     gradient: GradientPath = "analytic",
-    lr_decay: float | None = None,
     callbacks: Sequence[Callback] = (),
     mask: torch.Tensor | None = None,
     alpha: float = 0.0,
@@ -355,21 +436,6 @@ def fit(
         parameters = (core.beta,)
     torch_optimizer = make_optimizer(parameters, name=optimizer, lr=lr)
 
-    # A pre-built scheduler instance isn't a usable parameter here: an
-    # LRScheduler must be constructed bound to a specific optimizer
-    # (ExponentialLR(optimizer, gamma=...)), and `optimizer` only exists
-    # inside this function -- a caller could never construct a matching
-    # one beforehand. lr_decay=None (default) disables decay: plain
-    # fixed-lr Adam rarely triggers converged_=True within max_iter, but
-    # makes more progress within a fixed budget than decay does, since
-    # decaying from iteration 1 shrinks the effective learning rate too
-    # far too early. Decay is therefore opt-in, not default.
-    scheduler = (
-        torch.optim.lr_scheduler.ExponentialLR(torch_optimizer, gamma=lr_decay)
-        if lr_decay is not None
-        else None
-    )
-
     convergence = _ConvergenceMonitor(
         tol=tol,
         patience=patience,
@@ -384,20 +450,22 @@ def fit(
     for n_iter in range(1, max_iter + 1):
         objective_grad_energy: torch.Tensor | None = None
         if gradient == "analytic":
-            grad_beta, grad_energy = core.analytic_gradients(data, mask=mask)
-            if alpha:
-                grad_beta = grad_beta - 2.0 * alpha * core.beta.detach()
-                grad_energy = grad_energy - 2.0 * alpha * core.energy.detach()
-            if stopping_rule == "energy_gradient":
-                objective_grad_energy = grad_energy.detach()
-            core.beta.grad = grad_beta
-            if trainable == "joint":
-                core.energy.grad = grad_energy
-                if core.intercept is not None:
-                    with torch.no_grad():
-                        diff = torch.sigmoid(core()) - data
-                        if mask is not None:
-                            diff = mask * diff
+            with torch.no_grad():
+                diff = core._residual(data, mask=mask)
+                grad_beta = diff @ core.energy.T
+                grad_energy = core.beta.T @ diff if trainable == "joint" else None
+                if alpha:
+                    grad_beta = grad_beta - 2.0 * alpha * core.beta
+                    if grad_energy is not None:
+                        grad_energy = grad_energy - 2.0 * alpha * core.energy
+                if stopping_rule == "energy_gradient":
+                    if grad_energy is None:
+                        raise RuntimeError("Energy-gradient stopping requires a joint fit")
+                    objective_grad_energy = grad_energy
+                core.beta.grad = grad_beta
+                if trainable == "joint":
+                    core.energy.grad = grad_energy
+                    if core.intercept is not None:
                         pi_0 = torch.sigmoid(core.intercept)
                         core.intercept.grad = -diff.sum(dim=0) - 0.5 * (2.0 * pi_0 - 1.0)
         else:
@@ -413,9 +481,6 @@ def fit(
                 objective_grad_energy = core.energy.grad.detach()
 
         torch_optimizer.step()
-
-        if scheduler is not None:
-            scheduler.step()
 
         # Objective convergence and callbacks need post-update measurements.
         # Unpenalized sweeps without callbacks only need a final likelihood.

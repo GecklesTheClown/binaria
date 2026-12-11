@@ -1,14 +1,15 @@
 """Fit callbacks for history and resumable checkpoints."""
 
 import math
-import os
 from dataclasses import dataclass, field
+from numbers import Integral
 from pathlib import Path
 from typing import Protocol
 
 import torch
 
 from binaria._core import Core
+from binaria._io import atomic_write
 
 
 @dataclass(frozen=True)
@@ -68,8 +69,9 @@ class History:
     saturation_fraction: dict[float, list[float]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.every, int) or isinstance(self.every, bool) or self.every < 1:
+        if not isinstance(self.every, Integral) or isinstance(self.every, bool) or self.every < 1:
             raise ValueError(f"every must be a positive int, got {self.every!r}")
+        self.every = int(self.every)
         thresholds = tuple(self.saturation_thresholds)
         if any(not math.isfinite(value) or not 0.0 < value < 0.5 for value in thresholds) or len(
             set(thresholds)
@@ -161,8 +163,9 @@ class Checkpoint:
 
     def __post_init__(self) -> None:
         self.path = Path(self.path)
-        if not isinstance(self.every, int) or isinstance(self.every, bool) or self.every < 1:
+        if not isinstance(self.every, Integral) or isinstance(self.every, bool) or self.every < 1:
             raise ValueError(f"every must be a positive int, got {self.every!r}")
+        self.every = int(self.every)
 
     def on_iteration(
         self,
@@ -184,16 +187,13 @@ class Checkpoint:
             "optimizer_state_dict": optimizer.state_dict(),
             "rng_state": torch.get_rng_state(),
         }
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        # Same-directory replacement keeps the write atomic.
-        tmp_path = self.path.parent / (self.path.name + ".tmp")
-        torch.save(checkpoint_state, tmp_path)
-        os.replace(tmp_path, self.path)
+        with atomic_write(self.path) as tmp_path:
+            torch.save(checkpoint_state, tmp_path)
 
 
 def load_checkpoint(path: Path, core: Core, optimizer: torch.optim.Optimizer) -> int:
     """Restore a fit checkpoint and return its completed iteration count."""
-    state = torch.load(path, weights_only=False)
+    state = torch.load(path, weights_only=True)
     core.load_state_dict(state["model_state_dict"])
     optimizer.load_state_dict(state["optimizer_state_dict"])
     torch.set_rng_state(state["rng_state"])

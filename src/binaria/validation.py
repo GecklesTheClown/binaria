@@ -1,9 +1,118 @@
-"""Coerce binary inputs and fitted outputs at the estimator boundary."""
+"""Coerce binary inputs, validate hyperparameters, and format public outputs."""
 
+import math
+from dataclasses import dataclass
+from numbers import Integral, Real
 from typing import Literal
 
 import numpy as np
 import torch
+
+from binaria._optim import GradientPath, OptimizerName, StoppingRule
+
+
+@dataclass(frozen=True)
+class ValidatedFitHyperparameters:
+    """Normalized Python-native hyperparameters shared by estimator and selector fits."""
+
+    max_iter: int
+    tol: float
+    patience: int
+    stopping_rule: StoppingRule
+    learning_rate: float
+    optimizer: OptimizerName
+    gradient: GradientPath
+    fit_intercept: bool
+    dtype: torch.dtype
+    random_state: int | None
+
+
+def validate_positive_int(value: object, name: str) -> int:
+    """Validate a positive integer scalar and return a plain Python ``int``."""
+    if not isinstance(value, Integral) or isinstance(value, bool) or value < 1:
+        raise ValueError(f"{name} must be a positive int, got {value!r}")
+    return int(value)
+
+
+def validate_nonnegative_real(value: object, name: str) -> float:
+    """Validate a finite non-negative real scalar and return a plain Python ``float``."""
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
+    result = float(value)
+    if not math.isfinite(result) or result < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
+    return result
+
+
+def validate_positive_real(value: object, name: str) -> float:
+    """Validate a finite positive real scalar and return a plain Python ``float``."""
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+    result = float(value)
+    if not math.isfinite(result) or result <= 0.0:
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+    return result
+
+
+def validate_fit_hyperparameters(
+    *,
+    max_iter: object,
+    tol: object,
+    patience: object,
+    stopping_rule: object,
+    learning_rate: object,
+    optimizer: object,
+    gradient: object,
+    fit_intercept: object,
+    dtype: object,
+    random_state: object,
+) -> ValidatedFitHyperparameters:
+    """Validate and normalize fit hyperparameters shared by estimators and selectors."""
+    norm_max_iter = validate_positive_int(max_iter, "max_iter")
+    norm_tol = validate_nonnegative_real(tol, "tol")
+    norm_patience = validate_positive_int(patience, "patience")
+    if optimizer not in ("adam", "sgd", "squarem"):
+        raise ValueError(f"Unknown optimizer {optimizer!r}; expected 'adam', 'sgd', or 'squarem'")
+    if stopping_rule not in ("objective", "energy_gradient"):
+        raise ValueError(
+            f"stopping_rule must be 'objective' or 'energy_gradient', got {stopping_rule!r}"
+        )
+    if optimizer == "squarem" and stopping_rule == "energy_gradient":
+        raise ValueError("SQUAREM optimizer requires objective stopping")
+    norm_lr = validate_positive_real(learning_rate, "learning_rate")
+    if gradient not in ("analytic", "autograd"):
+        raise ValueError(f"gradient must be 'analytic' or 'autograd', got {gradient!r}")
+    if not isinstance(fit_intercept, bool):
+        raise ValueError(f"fit_intercept must be a bool, got {fit_intercept!r}")
+    if dtype not in (torch.float32, torch.float64):
+        raise ValueError(f"dtype must be torch.float32 or torch.float64, got {dtype!r}")
+    norm_seed: int | None
+    if random_state is None:
+        norm_seed = None
+    elif (
+        not isinstance(random_state, Integral) or isinstance(random_state, bool) or random_state < 0
+    ):
+        raise ValueError(f"random_state must be a non-negative int or None, got {random_state!r}")
+    else:
+        norm_seed = int(random_state)
+    return ValidatedFitHyperparameters(
+        max_iter=norm_max_iter,
+        tol=norm_tol,
+        patience=norm_patience,
+        stopping_rule=stopping_rule,
+        learning_rate=norm_lr,
+        optimizer=optimizer,
+        gradient=gradient,
+        fit_intercept=fit_intercept,
+        dtype=dtype,
+        random_state=norm_seed,
+    )
+
+
+def _tensor_from_numpy(arr: np.ndarray) -> torch.Tensor:
+    if not arr.flags.writeable or any(stride < 0 for stride in arr.strides):
+        arr = arr.copy()
+    return torch.from_numpy(arr)
 
 
 def _is_pandas_dataframe(x: object) -> bool:
@@ -40,14 +149,14 @@ def validate_binary_matrix(
     if isinstance(x, torch.Tensor):
         tensor = x
     elif _is_pandas_dataframe(x):
-        tensor = torch.from_numpy(x.to_numpy())  # type: ignore[attr-defined]
+        tensor = _tensor_from_numpy(x.to_numpy())  # type: ignore[attr-defined]
     elif _is_scipy_sparse(x):
         # Accepted and densified: the model is dense in beta@energy
         # regardless, so exploiting sparsity is a research project, not a
         # v1 feature.
-        tensor = torch.from_numpy(x.toarray())  # type: ignore[attr-defined]
+        tensor = _tensor_from_numpy(x.toarray())  # type: ignore[attr-defined]
     else:
-        tensor = torch.from_numpy(np.asarray(x))
+        tensor = _tensor_from_numpy(np.asarray(x))
 
     if tensor.ndim != 2:
         raise ValueError(

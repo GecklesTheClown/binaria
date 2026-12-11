@@ -12,26 +12,29 @@ selector = SiGMoiDSelector([2, 3, 4, 6, 8]).fit(x)
 
 selector.best_n_components_
 selector.best_alpha_
-selector.selection_rule_
-selector.eligible_n_components_
-selector.selection_threshold_
+selector.best_score_
+selector.summary_
 selector.cv_results_["converged"]
 ```
 
-For held-out likelihood, each candidate's score is its mean log-likelihood per
-held-out entry across repeats. The score leader has the highest mean. The
-selector keeps every cell whose mean is within **one population standard
-deviation of the leader's repeat scores** and picks the smallest `k` in that
-set, then the largest `alpha`. This is a parsimony rule, not a statistical test
-or a confidence interval. AIC and BIC are retained for legacy comparisons:
-they use the lowest mean criterion score and apply parsimony only to exact ties.
+`SiGMoiDSelector` ranks each `(k, alpha)` cell by its mean score across
+repeats:
+
+- **`criterion="held_out_ll"` (default):** selects the cell with the
+  **maximum** mean log-likelihood per held-out entry.
+- **`criterion="aic"` / `criterion="bic"`:** selects the cell with the
+  **minimum** mean criterion score, matching the minimized AIC formulation in
+  Zhao, Plata & Dixit (2021).
+
+Exact ties in mean score are broken deterministically by smallest `k`, then
+largest `alpha`.
 
 | Field | Meaning |
 | --- | --- |
-| `selection_rule_ == "best_score"` | The selected cell also has the best mean score. |
-| `selection_rule_ == "parsimony"` | A simpler eligible cell was selected. |
-| `eligible_n_components_` | Component counts inside the selection window. |
-| `selection_threshold_` | Best mean held-out score minus its standard deviation; for AIC/BIC, the best mean score. |
+| `best_n_components_` | Component count of the winning `(k, alpha)` cell. |
+| `best_alpha_` | Regularization strength of the winning `(k, alpha)` cell. |
+| `best_score_` | Mean criterion score of the winning cell. |
+| `summary_` | Per-cell summary statistics (`mean_score`, `std_score`, `median_score`, `best_score`, convergence counts, and fit times). |
 | `cv_results_["converged"]` | Whether the configured `stopping_rule` stayed below `tol` for `patience` consecutive checks before `max_iter`. |
 
 These are descriptions of the implemented procedure, not evidence that the
@@ -57,12 +60,10 @@ appropriate for real data; the current default grid is provisional.
 
 ## Repeats
 
-The selector runs `n_repeats` fits per cell. Held-out likelihood requires at
-least two repeats; AIC/BIC allow one. Each held-out repeat draws a fresh block
-and initialization. A block is shared across candidates within a repeat so
-scores are evaluated on the same entries, but no pairwise significance test
-is performed. More repeats can stabilize the mean and standard deviation at
-additional compute cost.
+The selector runs `n_repeats` fits per cell (default `20`, minimum `1` for all
+criteria). Each held-out repeat draws a fresh block and initialization. A block
+is shared across candidates within a repeat so scores are evaluated on the same
+entries. More repeats can stabilize the mean score at additional compute cost.
 
 ## Current limitations
 
@@ -70,8 +71,6 @@ additional compute cost.
   [implementation microbenchmarks](performance.md) measure execution overhead.
 - Optimizer convergence does not by itself validate the selected component
   count.
-- The one-standard-deviation window is a heuristic. It does not imply that
-  eligible candidates have equal performance or identify the true rank.
 - A selection at either edge of the candidate grid leaves behavior outside the
   grid unknown.
 
@@ -88,7 +87,6 @@ selector.save_audit("selection-audit.json")
 ```
 
 The JSON contains the resolved grid and settings, a digest of the input
-matrix, every fit's seeds and scores, convergence, aggregate rankings, the
-selection threshold, per-fit and aggregate training times, eligible
-candidates, and the exact rule that produced the selected `(k, alpha)` pair.
+matrix, every fit's seeds and scores, convergence, aggregate rankings,
+per-fit and aggregate training times, and the selected `(k, alpha)` pair.
 It contains no copy of the input matrix itself.

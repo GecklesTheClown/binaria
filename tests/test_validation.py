@@ -66,3 +66,20 @@ def test_narrowing_dtype_cannot_make_invalid_values_binary() -> None:
     value = np.array([[1.0 + 1e-9, 0.0]], dtype=np.float64)
     with pytest.raises(ValueError, match="outside"):
         validate_binary_matrix(value, dtype=torch.float32)
+
+
+def test_reversed_and_readonly_numpy_arrays_are_accepted_without_warning() -> None:
+    import warnings
+
+    base = np.array([[0, 1, 0], [1, 0, 1]], dtype=np.float64)
+    reversed_view = base[::-1, ::-1]
+    readonly = base.copy()
+    readonly.setflags(write=False)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        t_rev = validate_binary_matrix(reversed_view)
+        t_ro = validate_binary_matrix(readonly)
+
+    assert torch.equal(t_rev, torch.as_tensor(reversed_view.copy()))
+    assert torch.equal(t_ro, torch.as_tensor(base))

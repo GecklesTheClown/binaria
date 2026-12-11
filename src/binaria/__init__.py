@@ -19,10 +19,10 @@ Quick start
     # Choosing k
     selector = SiGMoiDSelector([2, 3, 4, 6, 8]).fit(x)
     selector.best_n_components_
-    selector.selection_rule_   # "best_score" | "parsimony"
+    selector.best_alpha_
 
 The numerical defaults and selection behavior have not yet been evaluated
-experimentally. Inspect ``selection_rule_`` and the convergence values in
+experimentally. Inspect ``summary_`` and the convergence values in
 ``cv_results_`` when interpreting a selected k.
 
 What is exported

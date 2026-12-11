@@ -52,7 +52,12 @@ def fit_once(data: torch.Tensor, *, observed: bool) -> object:
         generator=torch.Generator(device=data.device).manual_seed(3),
     )
     return fit(
-        core, data, alpha=0.0, max_iter=100, callbacks=[History(every=1000)] if observed else []
+        core,
+        data,
+        optimizer="adam",
+        alpha=0.0,
+        max_iter=100,
+        callbacks=[History(every=1000)] if observed else [],
     )
 
 

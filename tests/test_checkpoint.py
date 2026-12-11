@@ -75,7 +75,6 @@ def test_a_resumed_sweep_is_bit_identical_to_an_uninterrupted_one(tmp_path: Path
     assert resumed.best_n_components_ == uninterrupted.best_n_components_
     assert resumed.best_alpha_ == uninterrupted.best_alpha_
     assert resumed.best_score_ == uninterrupted.best_score_
-    assert resumed.selection_rule_ == uninterrupted.selection_rule_
 
 
 def test_resuming_actually_skips_the_finished_fits(tmp_path: Path) -> None:
@@ -257,3 +256,30 @@ def test_interruption_keeps_every_completed_fit_within_a_repeat(
     resumed = _run(_binary(), checkpoint=path)
     uninterrupted = _run(_binary())
     assert np.array_equal(resumed.cv_results_["score"], uninterrupted.cv_results_["score"])
+
+
+def test_checkpoint_loads_safely_and_rejects_untrusted_pickle(tmp_path: Path) -> None:
+    import pickle
+
+    from binaria._selection_checkpoint import _load_checkpoint
+
+    path = tmp_path / "bad.ckpt"
+    torch.save({"payload": Path("untrusted")}, path)
+    with pytest.raises(pickle.UnpicklingError):
+        _load_checkpoint(path, {})
+
+
+def test_execution_device_tracks_worker_pinned_devices() -> None:
+    from binaria.executors import MultiGPUExecutor, SerialExecutor
+    from binaria.selection import _execution_device
+
+    assert _execution_device(SerialExecutor(), torch.device("cpu")) == "cpu"
+    assert _execution_device(SerialExecutor(), torch.device("cuda:0")) == "cuda"
+    assert (
+        _execution_device(MultiGPUExecutor(devices=["cuda:0", "cuda:1"]), torch.device("cpu"))
+        == "cuda"
+    )
+    assert (
+        _execution_device(MultiGPUExecutor(devices=["cpu", "cuda:0"]), torch.device("cpu"))
+        == "cpu,cuda"
+    )

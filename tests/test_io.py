@@ -214,3 +214,48 @@ def test_feature_metadata_is_restored_from_saved_factors(tmp_path: Path) -> None
     save(model, path)
     restored = load(path)
     assert restored.n_features_in_ == model.n_features_in_ == model.components_.shape[1]
+
+
+def test_save_and_load_with_local_callback_and_numpy_scalars(tmp_path: Path) -> None:
+    class LocalLogger:
+        def on_iteration(self, *, state, core, optimizer) -> None:  # type: ignore[no-untyped-def]
+            del state, core, optimizer
+
+    model = SiGMoiD(
+        n_components=np.int64(2),  # type: ignore[arg-type]
+        max_iter=np.int64(5),  # type: ignore[arg-type]
+        random_state=np.int64(0),  # type: ignore[arg-type]
+        callbacks=[LocalLogger()],
+    ).fit(_binary(20, 10))
+    path = tmp_path / "local-cb.pt"
+    save(model, path)
+    restored = load(path)
+    assert restored.callbacks is None
+    assert np.array_equal(restored.components_, model.components_)
+    assert np.array_equal(restored.embedding_, model.embedding_)
+
+
+def test_load_rejects_untrusted_pickle_payload(tmp_path: Path) -> None:
+    import pickle
+
+    path = tmp_path / "untrusted.pt"
+    torch.save({"payload": Path("not-a-tensor")}, path)
+    with pytest.raises(pickle.UnpicklingError):
+        load(path)
+
+
+def test_save_cleans_up_temp_file_on_write_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = _fitted(max_iter=5)
+    path = tmp_path / "broken.pt"
+
+    def fail_save(obj: object, target: object) -> None:
+        del obj
+        Path(str(target)).write_bytes(b"partial")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(torch, "save", fail_save)
+    with pytest.raises(OSError, match="disk full"):
+        save(model, path)
+    assert list(tmp_path.iterdir()) == []

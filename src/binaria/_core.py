@@ -102,6 +102,13 @@ class Core(nn.Module):
         return -(mask * per_entry).sum()
 
     @torch.no_grad()
+    def _residual(self, data: torch.Tensor, *, mask: torch.Tensor | None = None) -> torch.Tensor:
+        diff = torch.sigmoid(self()) - data
+        if mask is not None:
+            diff = mask * diff
+        return diff
+
+    @torch.no_grad()
     def analytic_gradients(
         self, data: torch.Tensor, *, mask: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -116,10 +123,7 @@ class Core(nn.Module):
         # Masking is the same Eq 3 formula restricted to visible entries,
         # not a new derivation: zeroing the held-out residuals in `diff`
         # before the matmuls drops their contribution to both sums.
-        pi = torch.sigmoid(self())
-        diff = pi - data
-        if mask is not None:
-            diff = mask * diff
+        diff = self._residual(data, mask=mask)
         grad_beta = diff @ self.energy.T
         grad_energy = self.beta.T @ diff
         return grad_beta, grad_energy

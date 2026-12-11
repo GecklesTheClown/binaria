@@ -12,7 +12,6 @@ criterion names; the fit strategy remains an internal detail.
 
 import importlib.metadata
 import json
-import math
 import os
 import platform
 import tempfile
@@ -20,13 +19,13 @@ import warnings
 from collections.abc import Sequence
 from dataclasses import asdict
 from itertools import product
-from numbers import Integral, Real
 from pathlib import Path
 
 import numpy as np
 import torch
 from sklearn.base import BaseEstimator
 
+from binaria._io import atomic_write
 from binaria._optim import GradientPath, OptimizerName, StoppingRule
 from binaria._selection_checkpoint import (
     _data_digest,
@@ -46,8 +45,14 @@ from binaria._selection_scoring import aic as aic
 from binaria._selection_scoring import bic as bic
 from binaria._selection_scoring import make_block_mask as make_block_mask
 from binaria._selection_scoring import param_count as param_count
-from binaria.executors import Executor, SerialExecutor, _iter_results
-from binaria.validation import validate_binary_matrix
+from binaria.executors import Executor, MultiGPUExecutor, SerialExecutor, _iter_results
+from binaria.validation import (
+    ValidatedFitHyperparameters,
+    validate_binary_matrix,
+    validate_fit_hyperparameters,
+    validate_nonnegative_real,
+    validate_positive_int,
+)
 
 # Provisional grid spanning the unpenalized and penalized objectives.
 DEFAULT_ALPHA_RANGE = (0.0, 0.03, 0.1, 0.3, 1.0, 3.0)
@@ -69,6 +74,14 @@ _RESULT_COLUMNS = (
 )
 
 
+def _execution_device(executor: Executor, data_device: torch.device) -> str:
+    """Device type where fits actually execute (worker-pinned devices override data_device)."""
+    if isinstance(executor, MultiGPUExecutor):
+        device_types = sorted({torch.device(dev).type for dev in executor.devices})
+        return device_types[0] if len(device_types) == 1 else ",".join(device_types)
+    return data_device.type
+
+
 class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
     """
     Select the number of latent components (k) for SiGMoiD.
@@ -82,8 +95,10 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
     n_components_range : sequence of int
         Candidate values of k to evaluate.
     criterion : {"held_out_ll", "aic", "bic"}, default="held_out_ll"
-        Criterion used to rank candidates. Held-out log-likelihood is the
-        default. AIC and BIC use ``param_count``.
+        Criterion used to rank candidates by mean score across repeats.
+        ``"held_out_ll"`` (default) maximizes mean held-out log-likelihood
+        per held-out entry. ``"aic"`` and ``"bic"`` minimize mean AIC/BIC
+        using ``param_count``.
     alpha_range : sequence of float or None, default=None
         L2 regularization strengths to sweep jointly with ``k``.
 
@@ -92,8 +107,7 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
         always used as given. The default grid is provisional and has not
         been established empirically.
     n_repeats : int, default=20
-        Repeats per cell. Held-out selection requires at least two repeats
-        to measure score spread; AIC and BIC allow one.
+        Repeats per cell (must be at least 1).
 
         For ``held_out_ll`` each repeat draws a fresh 2x2 partition (shared
         across all cells) *and* fresh initializations; for AIC/BIC there is
@@ -127,8 +141,8 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
     audit : bool, default=False
         Build a self-contained, JSON-serializable decision record in
         ``audit_trail_``. It includes resolved settings, a data digest,
-        every fit and seed, aggregate scores, the selection threshold,
-        convergence outcomes, and the final choice.
+        every fit and seed, aggregate scores, convergence outcomes, and
+        the final choice.
 
     Attributes
     ----------
@@ -146,21 +160,13 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
         atomic JSON record that can be inspected without this Python object.
     best_alpha_ : float
         The regularization strength in the winning cell.
-    eligible_n_components_ : ndarray
-        Component counts within one standard deviation of the best mean
-        held-out score. For AIC/BIC, only exact best-mean ties are eligible.
-    selection_threshold_ : float
-        Best mean held-out score minus its population standard deviation;
-        for AIC/BIC, the best mean criterion score.
-    selection_rule_ : {"best_score", "parsimony"}
-        Whether the selected cell has the best mean score or was chosen from
-        the eligible set by smallest k, then largest alpha.
     n_repeats_ : int
         Repeats actually run per cell.
     scores_ : dict
         Per-cell score lists, keyed by ``(n_components, alpha)``.
     best_n_components_ : int
-        Smallest eligible component count, with largest alpha breaking ties.
+        Component count of the winning cell (smallest ``k``, then largest
+        ``alpha``, on exact ties).
     best_score_ : float
         Mean score of the selected cell.
 
@@ -284,19 +290,20 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
         del y
         self.__dict__.pop("audit_trail_", None)
         criterion = self._resolve_criterion()
-        components = list(dict.fromkeys(self.n_components_range))
-        alphas = list(dict.fromkeys(self._resolve_alpha_range(criterion)))
-        self._validate_hyperparameters(components, alphas)
-        n_repeats = self._validated_n_repeats(criterion)
+        raw_components = list(self.n_components_range)
+        raw_alphas = list(self._resolve_alpha_range(criterion))
+        components, alphas, n_repeats, hp = self._validate_hyperparameters(
+            raw_components, raw_alphas
+        )
         self._warn_if_penalized_information_criterion(criterion)
 
         device = torch.device(self.device) if self.device is not None else None
-        data = validate_binary_matrix(x, dtype=self.dtype, device=device)
+        data = validate_binary_matrix(x, dtype=hp.dtype, device=device)
 
         # Duplicates would collapse in the score dictionary.
         cells = [(index, k, a) for (index, k), a in product(enumerate(components), alphas)]
 
-        seed_rng = np.random.default_rng(self.random_state)
+        seed_rng = np.random.default_rng(hp.random_state)
         # Common random numbers. Partition seeds are drawn once per REPEAT
         # and shared by every (k, alpha) cell, so any two configurations are
         # always compared on identical train/test splits.
@@ -344,17 +351,17 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
             "alphas": tuple(alphas),
             "criterion": criterion.name,
             "n_repeats": n_repeats,
-            "random_state": self.random_state,
-            "max_iter": self.max_iter,
-            "tol": self.tol,
-            "patience": self.patience,
-            "stopping_rule": self.stopping_rule,
-            "learning_rate": self.learning_rate,
-            "optimizer": self.optimizer,
-            "gradient": self.gradient,
-            "fit_intercept": self.fit_intercept,
-            "dtype": str(self.dtype),
-            "device": str(data.device),
+            "random_state": hp.random_state,
+            "max_iter": hp.max_iter,
+            "tol": hp.tol,
+            "patience": hp.patience,
+            "stopping_rule": hp.stopping_rule,
+            "learning_rate": hp.learning_rate,
+            "optimizer": hp.optimizer,
+            "gradient": hp.gradient,
+            "fit_intercept": hp.fit_intercept,
+            "dtype": str(hp.dtype),
+            "device": _execution_device(executor, data.device),
             "shape": tuple(data.shape),
             "data_digest": _data_digest(data)
             if self.checkpoint is not None or self.audit
@@ -398,15 +405,15 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
                         int(partition_seeds[repeat]) if criterion.requires_masking else None
                     ),
                     device=device,
-                    dtype=self.dtype,
-                    max_iter=self.max_iter,
-                    tol=self.tol,
-                    patience=self.patience,
-                    stopping_rule=self.stopping_rule,
-                    learning_rate=self.learning_rate,
-                    optimizer=self.optimizer,
-                    gradient=self.gradient,
-                    fit_intercept=self.fit_intercept,
+                    dtype=hp.dtype,
+                    max_iter=hp.max_iter,
+                    tol=hp.tol,
+                    patience=hp.patience,
+                    stopping_rule=hp.stopping_rule,
+                    learning_rate=hp.learning_rate,
+                    optimizer=hp.optimizer,
+                    gradient=hp.gradient,
+                    fit_intercept=hp.fit_intercept,
                 )
                 for repeat, (k_index, n_components, alpha) in product(range(n_repeats), cells)
             ]
@@ -448,21 +455,15 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
         self.n_repeats_ = n_repeats
         self.scores_ = scores
 
-        leader, eligible, threshold = _select_by_score(scores, criterion)
-        best_cell = min(eligible, key=lambda cell: (cell[0], -cell[1]))
-        self.selection_rule_ = "best_score" if best_cell == leader else "parsimony"
-        self.selection_threshold_ = threshold
-        self.eligible_n_components_ = np.asarray(sorted({k for k, _ in eligible}))
+        best_cell, best_score = _select_by_score(scores, criterion)
         self.best_n_components_, self.best_alpha_ = int(best_cell[0]), float(best_cell[1])
-        self.best_score_ = float(np.mean(scores[best_cell]))
+        self.best_score_ = best_score
         self.n_features_in_ = data.shape[1]
         if self.audit:
             self.audit_trail_ = self._build_audit_trail(
                 fingerprint=fingerprint,
                 criterion=criterion,
                 rows=rows,
-                leader=leader,
-                eligible=eligible,
                 best_cell=best_cell,
             )
         return self
@@ -473,8 +474,6 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
         fingerprint: dict[str, object],
         criterion: _Criterion,
         rows: dict[str, list[object]],
-        leader: tuple[int, float],
-        eligible: list[tuple[int, float]],
         best_cell: tuple[int, float],
     ) -> dict[str, object]:
         fit_records = [
@@ -497,12 +496,11 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
             for key, value in fingerprint.items()
         }
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "package_version": importlib.metadata.version("binaria"),
             "environment": {
                 "python": platform.python_version(),
                 "numpy": np.__version__,
-                "scipy": importlib.metadata.version("scipy"),
                 "torch": torch.__version__,
             },
             "criterion": {
@@ -526,15 +524,6 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
             "summary": summary_records,
             "decision": {
                 "ranking_basis": "mean_score",
-                "threshold": self.selection_threshold_,
-                "leader": {
-                    "n_components": int(leader[0]),
-                    "alpha": float(leader[1]),
-                },
-                "eligible_cells": [
-                    {"n_components": int(k), "alpha": float(alpha)} for k, alpha in eligible
-                ],
-                "selection_rule": self.selection_rule_,
                 "selected": {
                     "n_components": int(best_cell[0]),
                     "alpha": float(best_cell[1]),
@@ -547,88 +536,40 @@ class SiGMoiDSelector(BaseEstimator):  # type: ignore[misc]
         """Write ``audit_trail_`` as an atomic, human-readable JSON file."""
         if not hasattr(self, "audit_trail_"):
             raise ValueError("No audit trail is available; fit with audit=True first")
-        destination = Path(path)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = destination.parent / (destination.name + ".tmp")
-        with tmp_path.open("w", encoding="utf-8") as stream:
-            json.dump(self.audit_trail_, stream, indent=2, sort_keys=True, allow_nan=False)
-            stream.write("\n")
-        os.replace(tmp_path, destination)
+        with atomic_write(Path(path)) as tmp_path:
+            with tmp_path.open("w", encoding="utf-8") as stream:
+                json.dump(self.audit_trail_, stream, indent=2, sort_keys=True, allow_nan=False)
+                stream.write("\n")
 
     def _validate_hyperparameters(
         self, components: Sequence[object], alphas: Sequence[object]
-    ) -> None:
+    ) -> tuple[list[int], list[float], int, ValidatedFitHyperparameters]:
         if not components:
             raise ValueError("n_components_range must contain at least one value")
-        if any(
-            not isinstance(value, Integral) or isinstance(value, bool) or value < 1
-            for value in components
-        ):
-            raise ValueError(f"n_components_range must contain positive integers, got {components}")
+        norm_components = list(
+            dict.fromkeys(validate_positive_int(v, "n_components_range") for v in components)
+        )
         if not alphas:
             raise ValueError("alpha_range must contain at least one value")
-        if any(
-            not isinstance(value, Real) or not math.isfinite(value) or value < 0 for value in alphas
-        ):
-            raise ValueError(f"alpha_range must contain finite non-negative numbers, got {alphas}")
-        if (
-            not isinstance(self.max_iter, Integral)
-            or isinstance(self.max_iter, bool)
-            or self.max_iter < 1
-        ):
-            raise ValueError(f"max_iter must be a positive int, got {self.max_iter!r}")
-        if not isinstance(self.tol, Real) or not math.isfinite(self.tol) or self.tol < 0:
-            raise ValueError(f"tol must be a finite non-negative number, got {self.tol!r}")
-        if (
-            not isinstance(self.patience, Integral)
-            or isinstance(self.patience, bool)
-            or self.patience < 1
-        ):
-            raise ValueError(f"patience must be a positive int, got {self.patience!r}")
-        if self.optimizer not in ("adam", "sgd", "squarem"):
-            raise ValueError(
-                f"Unknown optimizer {self.optimizer!r}; expected 'adam', 'sgd', or 'squarem'"
-            )
-        if self.stopping_rule not in ("objective", "energy_gradient"):
-            raise ValueError(
-                "stopping_rule must be 'objective' or 'energy_gradient', "
-                f"got {self.stopping_rule!r}"
-            )
-        if self.optimizer == "squarem" and self.stopping_rule == "energy_gradient":
-            raise ValueError("SQUAREM optimizer requires objective stopping")
-        if (
-            not isinstance(self.learning_rate, Real)
-            or not math.isfinite(self.learning_rate)
-            or self.learning_rate <= 0
-        ):
-            raise ValueError(
-                f"learning_rate must be a finite positive number, got {self.learning_rate!r}"
-            )
-        if self.gradient not in ("analytic", "autograd"):
-            raise ValueError(f"gradient must be 'analytic' or 'autograd', got {self.gradient!r}")
-        if not isinstance(self.fit_intercept, bool):
-            raise ValueError(f"fit_intercept must be a bool, got {self.fit_intercept!r}")
-        if self.dtype not in (torch.float32, torch.float64):
-            raise ValueError(f"dtype must be torch.float32 or torch.float64, got {self.dtype!r}")
-        if self.random_state is not None and (
-            not isinstance(self.random_state, Integral)
-            or isinstance(self.random_state, bool)
-            or self.random_state < 0
-        ):
-            raise ValueError(
-                f"random_state must be a non-negative int or None, got {self.random_state!r}"
-            )
+        norm_alphas = list(
+            dict.fromkeys(validate_nonnegative_real(v, "alpha_range") for v in alphas)
+        )
+        n_repeats = validate_positive_int(self.n_repeats, "n_repeats")
+        hp = validate_fit_hyperparameters(
+            max_iter=self.max_iter,
+            tol=self.tol,
+            patience=self.patience,
+            stopping_rule=self.stopping_rule,
+            learning_rate=self.learning_rate,
+            optimizer=self.optimizer,
+            gradient=self.gradient,
+            fit_intercept=self.fit_intercept,
+            dtype=self.dtype,
+            random_state=self.random_state,
+        )
         if not isinstance(self.audit, bool):
             raise ValueError(f"audit must be a bool, got {self.audit!r}")
-
-    def _validated_n_repeats(self, criterion: _Criterion) -> int:
-        """Require two held-out repeats to measure score spread."""
-        if not isinstance(self.n_repeats, int) or isinstance(self.n_repeats, bool):
-            raise ValueError(f"n_repeats must be an int, got {self.n_repeats!r}")
-        floor = 2 if criterion.requires_masking else 1
-        if self.n_repeats < floor:
-            raise ValueError(f"n_repeats must be at least {floor} for {criterion.name}")
-        return int(self.n_repeats)
+        return norm_components, norm_alphas, n_repeats, hp
 
     def _summarise(self, criterion: _Criterion) -> dict[str, np.ndarray]:
         # One row per (n_components, alpha) cell -- the grid is flattened

@@ -201,8 +201,6 @@ def test_selector_rejects_criterion_objects_instead_of_mis_scoring_them() -> Non
 
 @pytest.mark.parametrize("criterion", ["aic", "bic", "held_out_ll"])
 def test_selector_best_matches_its_criterion_direction(criterion: str) -> None:
-    # Pins direction per criterion against the score leader. Parsimony may
-    # select a different held-out cell inside the one-SD window.
     data = _synthetic_binary(60, 30, true_k=3).numpy()
     selector = SiGMoiDSelector(
         [2, 3, 5],
@@ -220,8 +218,10 @@ def test_selector_best_matches_its_criterion_direction(criterion: str) -> None:
     means = selector.summary_["mean_score"]
     components = selector.summary_["n_components"]
     expected = components[int(np.argmax(means) if criterion == "held_out_ll" else np.argmin(means))]
-    leader, _, _ = _select_by_score(selector.scores_, selector._resolve_criterion())
-    assert leader[0] == expected
+    best_cell, best_score = _select_by_score(selector.scores_, selector._resolve_criterion())
+    assert best_cell[0] == expected
+    assert selector.best_n_components_ == expected
+    assert selector.best_score_ == pytest.approx(best_score)
 
 
 # --- selector ------------------------------------------------------------
@@ -267,18 +267,23 @@ def test_audit_mode_records_and_saves_the_complete_decision(tmp_path: Path) -> N
         selector.fit(data)
 
     trail = selector.audit_trail_
+    assert trail["schema_version"] == 3
     assert len(trail["settings"]["data_digest"]) == 64
     assert trail["settings"]["patience"] == selector.patience
     assert trail["settings"]["stopping_rule"] == selector.stopping_rule
     assert len(trail["fits"]) == 4
     assert len(trail["summary"]) == 2
-    assert trail["decision"]["selected"]["n_components"] == selector.best_n_components_
-    assert trail["decision"]["selection_rule"] == selector.selection_rule_
-    assert trail["decision"]["ranking_basis"] == "mean_score"
-    assert trail["decision"]["threshold"] == selector.selection_threshold_
-    assert trail["decision"]["eligible_cells"]
-    assert "comparisons" not in trail["decision"]
+    assert trail["decision"] == {
+        "ranking_basis": "mean_score",
+        "selected": {
+            "n_components": selector.best_n_components_,
+            "alpha": selector.best_alpha_,
+            "score": selector.best_score_,
+        },
+    }
     assert trail["convergence"]["total_fit_time"] > 0.0
+    for removed in ("selection_rule_", "selection_threshold_", "eligible_n_components_"):
+        assert not hasattr(selector, removed)
 
     path = tmp_path / "nested" / "selection-audit.json"
     selector.save_audit(path)
@@ -390,18 +395,15 @@ def test_selector_sweeps_joint_k_alpha_grid() -> None:
     assert selector.best_alpha_ in (0.0, 0.1)
     assert selector.best_n_components_ in (2, 3)
     means = selector.summary_["mean_score"]
-    leader = int(np.argmax(means))
-    eligible = np.flatnonzero(means >= means[leader] - selector.summary_["std_score"][leader])
+    best_mean = float(np.max(means))
+    tied = np.flatnonzero(means == best_mean)
     chosen = min(
-        eligible,
+        tied,
         key=lambda i: (selector.summary_["n_components"][i], -selector.summary_["alpha"][i]),
     )
     assert selector.best_n_components_ == selector.summary_["n_components"][chosen]
     assert selector.best_alpha_ == selector.summary_["alpha"][chosen]
     assert selector.best_score_ == pytest.approx(means[chosen])
-    assert selector.selection_threshold_ == pytest.approx(
-        means[leader] - selector.summary_["std_score"][leader]
-    )
 
 
 def test_selector_warns_when_alpha_combined_with_information_criterion() -> None:
@@ -533,36 +535,43 @@ def test_init_seeds_pair_across_alpha_but_differ_across_k() -> None:
     assert not (k2 & k3), "init seeds should differ across k"
 
 
-def test_one_sd_rule_uses_mean_and_leaders_population_sd() -> None:
+def test_select_by_score_maximizes_held_out_ll_without_sd_window() -> None:
     scores = {
-        (2, 0.0): [0.60, 0.60],
+        (2, 0.0): [0.70, 0.70],  # mean 0.70 -- would be inside a 1-SD window of k=3
         (3, 0.0): [0.85, 0.65],  # mean 0.75, SD 0.10
-        (4, 0.0): [0.70, 0.70],
+        (4, 0.0): [0.72, 0.72],
     }
-    leader, eligible, threshold = _select_by_score(scores, _HELD_OUT_LL)
-    assert leader == (3, 0.0)
-    assert threshold == pytest.approx(0.65)
-    assert eligible == [(3, 0.0), (4, 0.0)]
+    best_cell, best_score = _select_by_score(scores, _HELD_OUT_LL)
+    assert best_cell == (3, 0.0)
+    assert best_score == pytest.approx(0.75)
 
 
-def test_legacy_information_criteria_use_best_mean_without_sd_window() -> None:
+@pytest.mark.parametrize("criterion", [_AIC, _BIC])
+def test_select_by_score_minimizes_information_criteria(criterion: object) -> None:
     scores = {(2, 0.0): [100.0, 100.0], (3, 0.0): [90.0, 110.0], (4, 0.0): [95.0, 100.0]}
-    leader, eligible, threshold = _select_by_score(scores, _AIC)
-    assert leader == (4, 0.0)
-    assert eligible == [(4, 0.0)]
-    assert threshold == 97.5
+    best_cell, best_score = _select_by_score(scores, criterion)  # type: ignore[arg-type]
+    assert best_cell == (4, 0.0)
+    assert best_score == pytest.approx(97.5)
 
 
-def test_parsimony_prefers_smallest_k_then_largest_alpha() -> None:
-    identical = {cell: [0.5] * 5 for cell in [(2, 0.0), (2, 1.0), (4, 0.0), (4, 1.0)]}
-    _, eligible, _ = _select_by_score(identical, _HELD_OUT_LL)
-    chosen = min(eligible, key=lambda cell: (cell[0], -cell[1]))
-    assert chosen == (2, 1.0), "smallest k, then largest alpha"
+@pytest.mark.parametrize("criterion", [_HELD_OUT_LL, _AIC, _BIC])
+def test_exact_ties_prefer_smallest_k_then_largest_alpha(criterion: object) -> None:
+    identical = {cell: [0.5] * 5 for cell in [(4, 0.0), (2, 0.0), (4, 1.0), (2, 1.0)]}
+    best_cell, best_score = _select_by_score(identical, criterion)  # type: ignore[arg-type]
+    assert best_cell == (2, 1.0), "smallest k, then largest alpha"
+    assert best_score == pytest.approx(0.5)
 
 
-def test_rejects_a_bad_n_repeats_value() -> None:
-    selector = SiGMoiDSelector([2], alpha_range=(0.0,), n_repeats="sometimes")
-    with pytest.raises(ValueError, match="must be an int"):
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_select_by_score_rejects_nonfinite_scores(bad: float) -> None:
+    with pytest.raises(FloatingPointError, match="nonfinite selection scores"):
+        _select_by_score({(2, 0.0): [0.5, bad]}, _HELD_OUT_LL)
+
+
+@pytest.mark.parametrize("bad_repeats", ["sometimes", 0, -1, True])
+def test_rejects_a_bad_n_repeats_value(bad_repeats: object) -> None:
+    selector = SiGMoiDSelector([2], alpha_range=(0.0,), n_repeats=bad_repeats)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="positive int"):
         selector.fit(_synthetic_binary(30, 15, true_k=2).numpy())
 
 
@@ -573,8 +582,10 @@ def test_rejects_a_bad_n_repeats_value() -> None:
         {"n_components_range": [0]},
         {"alpha_range": []},
         {"alpha_range": [-1.0]},
+        {"alpha_range": [True]},
         {"max_iter": 0},
         {"tol": -1.0},
+        {"tol": True},
         {"patience": 0},
         {"patience": True},
         {"patience": 1.5},
@@ -582,6 +593,7 @@ def test_rejects_a_bad_n_repeats_value() -> None:
         {"stopping_rule": "wrong"},
         {"optimizer": "squarem", "stopping_rule": "energy_gradient"},
         {"learning_rate": 0.0},
+        {"learning_rate": True},
         {"gradient": "wrong"},
         {"fit_intercept": 1},
         {"dtype": torch.int64},
@@ -601,13 +613,25 @@ def test_selector_rejects_invalid_hyperparameters(kwargs: dict[str, object]) -> 
         selector.fit(_synthetic_binary(20, 10, true_k=2).numpy())
 
 
-def test_held_out_requires_two_repeats_but_aic_allows_one() -> None:
+@pytest.mark.parametrize("criterion", ["held_out_ll", "aic", "bic"])
+def test_all_criteria_allow_single_repeat_and_keep_defaults(criterion: str) -> None:
+    default_selector = SiGMoiDSelector([2])
+    assert default_selector.criterion == "held_out_ll"
+    assert default_selector.n_repeats == 20
+
     data = _synthetic_binary(20, 12, true_k=2).numpy()
-    with pytest.raises(ValueError, match="at least 2"):
-        SiGMoiDSelector([2], alpha_range=(0.0,), n_repeats=1).fit(data)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
-        SiGMoiDSelector([2], criterion="aic", n_repeats=1, max_iter=2).fit(data)
+        selector = SiGMoiDSelector(
+            [2, 3],
+            alpha_range=(0.0,),
+            criterion=criterion,  # type: ignore[arg-type]
+            n_repeats=1,
+            max_iter=2,
+            random_state=0,
+        ).fit(data)
+    assert selector.n_repeats_ == 1
+    assert len(selector.cv_results_["score"]) == 2
 
 
 def test_energy_gradient_stopping_rule_supports_penalized_selector_cells() -> None:
@@ -725,3 +749,22 @@ def test_selector_records_input_feature_count() -> None:
     with pytest.warns(UserWarning, match="did not converge"):
         selector.fit(np.zeros((4, 6)))
     assert selector.n_features_in_ == 6
+
+
+def test_selector_numpy_ranges_and_scalars_serialize_in_save_audit(tmp_path: Path) -> None:
+    data = _synthetic_binary(20, 12, true_k=2).numpy()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        selector = SiGMoiDSelector(
+            np.arange(2, 4),  # type: ignore[arg-type]
+            alpha_range=np.array([0.1, 0.3], dtype=np.float32),  # type: ignore[arg-type]
+            n_repeats=np.int64(1),  # type: ignore[arg-type]
+            max_iter=np.int64(2),  # type: ignore[arg-type]
+            random_state=np.int64(0),  # type: ignore[arg-type]
+            audit=True,
+        ).fit(data)
+    audit_path = tmp_path / "audit.json"
+    selector.save_audit(audit_path)
+    loaded = json.loads(audit_path.read_text(encoding="utf-8"))
+    assert loaded == selector.audit_trail_
+    assert "scipy" not in loaded["environment"]

@@ -228,15 +228,17 @@ class MultiGPUExecutor:
         try:
             while pending:
                 done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                has_failure = any(future.exception() is not None for future in done)
                 # Deliver successful work before raising a failure from the
                 # same batch, so the caller can checkpoint those results.
                 for future in sorted(done, key=lambda future: future.exception() is not None):
                     index = pending.pop(future)
                     yield index, future.result()
-                    next_job = next(source, None)
-                    if next_job is not None:
-                        next_index, job = next_job
-                        pending[pool.submit(fn, job)] = next_index
+                    if not has_failure:
+                        next_job = next(source, None)
+                        if next_job is not None:
+                            next_index, job = next_job
+                            pending[pool.submit(fn, job)] = next_index
         finally:
             for future in pending:
                 future.cancel()

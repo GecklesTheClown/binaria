@@ -134,12 +134,15 @@ def test_fit_sets_the_documented_attributes_with_the_right_shapes() -> None:
         {"n_components": 0},
         {"max_iter": 0},
         {"tol": -1.0},
+        {"tol": False},
         {"patience": 0},
         {"patience": True},
         {"patience": 1.5},
         {"stopping_rule": "wrong"},
         {"learning_rate": 0.0},
+        {"learning_rate": True},
         {"alpha": -1.0},
+        {"alpha": True},
         {"fit_intercept": 1},
         {"fit_intercept": "yes"},
         {"gradient": "wrong"},
@@ -313,3 +316,19 @@ def test_binary_pipeline_preserves_feature_metadata_and_frozen_loadings() -> Non
         pipeline.transform(data[:, :-1])
     model.fit(data[:, :-1])
     assert model.n_features_in_ == data.shape[1] - 1
+
+
+def test_numpy_scalar_hyperparameters_work_end_to_end() -> None:
+    data = _binary(20, 10)
+    model = SiGMoiD(
+        n_components=np.int64(2),  # type: ignore[arg-type]
+        max_iter=np.int64(3),  # type: ignore[arg-type]
+        patience=np.int64(2),  # type: ignore[arg-type]
+        random_state=np.int64(0),  # type: ignore[arg-type]
+        history_every=np.int64(2),  # type: ignore[arg-type]
+        alpha=np.float32(0.1),  # type: ignore[arg-type]
+        tol=np.float32(1e-5),  # type: ignore[arg-type]
+    ).fit(data)
+    assert model.components_.shape == (2, 10)
+    assert model.transform(data[:4]).shape == (4, 2)
+    assert np.isfinite(model.score(data[:4]))

@@ -66,21 +66,14 @@ def main() -> None:
     converged = float(selector.cv_results_["converged"].mean())
     print(f"\nselected k : {selector.best_n_components_}")
     print(f"alpha      : {selector.best_alpha_}")
-    print(f"rule       : {selector.selection_rule_}")
+    print(f"score      : {selector.best_score_:.6f}")
     print(f"converged  : {converged:.0%}")
-    print(f"eligible k : {selector.eligible_n_components_.tolist()}")
 
     if converged < 0.10:
         print(
             "\nWARNING: fewer than 10% of fits met the stopping criterion.\n"
             "Treat the selected cell as provisional and review the optimizer\n"
             f"settings, including max_iter={args.max_iter}, before interpreting it."
-        )
-    elif selector.selection_rule_ == "parsimony":
-        print(
-            "\nNOTE: a simpler cell was within one standard deviation of the\n"
-            "best mean held-out score. This window is a parsimony rule, not\n"
-            "evidence that the eligible component counts are equivalent."
         )
     elif selector.best_n_components_ in (min(args.k), max(args.k)):
         print(
@@ -100,9 +93,7 @@ def main() -> None:
                 "density": float(data.mean()),
                 "best_n_components": int(selector.best_n_components_),
                 "best_alpha": float(selector.best_alpha_),
-                "selection_rule": selector.selection_rule_,
-                "selection_threshold": float(selector.selection_threshold_),
-                "eligible_n_components": selector.eligible_n_components_.tolist(),
+                "best_score": float(selector.best_score_),
                 "converged_fraction": converged,
                 "n_repeats": int(selector.n_repeats_),
             },

@@ -222,3 +222,28 @@ def test_compact_svd_preserves_rank_deficient_and_zero_products() -> None:
     assert not zero.beta.any()
     assert not zero.energy.any()
     assert zero.tied.all()
+
+
+def test_subspace_distance_handles_rank_deficient_and_zero_embeddings() -> None:
+    import math
+
+    rng = np.random.default_rng(0)
+    rank2 = np.column_stack([rng.normal(size=(30, 2)), np.zeros(30)])
+    rotated = rank2 @ ortho_group.rvs(3, random_state=42)
+    assert subspace_distance(rank2, rotated) < 1e-6
+
+    zeros = np.zeros((30, 3))
+    assert subspace_distance(zeros, zeros) == 0.0
+    assert subspace_distance(zeros, rank2) == pytest.approx(math.pi / 2)
+
+    rank3 = rng.normal(size=(30, 3))
+    assert subspace_distance(rank2, rank3) == pytest.approx(math.pi / 2)
+
+    with pytest.raises(ValueError, match="row counts"):
+        subspace_distance(rank2, rank2[:10])
+    with pytest.raises(ValueError, match="2-D"):
+        subspace_distance(np.ones(10), np.ones((10, 2)))
+    with pytest.raises(ValueError, match="finite"):
+        bad = rank2.copy()
+        bad[0, 0] = np.nan
+        subspace_distance(bad, rank2)

@@ -265,3 +265,23 @@ def test_unregularized_diagnostics_report_actual_factor_norms() -> None:
     assert model.history_.objective[-1] == pytest.approx(
         model.log_likelihood_ - model._core.intercept_penalty().item()
     )
+
+
+def test_history_and_checkpoint_accept_numpy_integer_stride(tmp_path: Path) -> None:
+    history = History(every=np.int64(2))  # type: ignore[arg-type]
+    checkpoint = Checkpoint(tmp_path / "ckpt.pt", every=np.int64(3))  # type: ignore[arg-type]
+    assert type(history.every) is int
+    assert history.every == 2
+    assert type(checkpoint.every) is int
+    assert checkpoint.every == 3
+
+
+def test_load_checkpoint_rejects_untrusted_pickle_payload(tmp_path: Path) -> None:
+    import pickle
+
+    path = tmp_path / "bad.pt"
+    torch.save({"payload": Path("untrusted")}, path)
+    core = Core(2, 2, 1)
+    optimizer = torch.optim.Adam(core.parameters(), lr=1e-3, maximize=True)
+    with pytest.raises(pickle.UnpicklingError):
+        load_checkpoint(path, core, optimizer)

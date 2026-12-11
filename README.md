@@ -46,14 +46,18 @@ model.embedding_  # (n_samples, n_components)
 
 selector = SiGMoiDSelector([2, 3, 4, 6, 8], audit=True).fit(x)
 selector.best_n_components_
-selector.selection_rule_
+selector.best_alpha_
 selector.cv_results_["converged"].mean()
 selector.save_audit("results/selection-audit.json")
 ```
 
-Adam is the default optimizer with `learning_rate=0.1`. Full-batch SGD with
-zero momentum is also available; set its learning rate explicitly because the
-default rate is intended for Adam:
+SQUAREM-accelerated majorization-minimization (`optimizer="squarem"`,
+learning-rate-free) is the default optimizer, together with a per-feature
+log-odds intercept (`fit_intercept=True`, so `π = σ(−βE + intercept)`) and
+`alpha=0.03`. Pass `fit_intercept=False` for the zero-intercept paper
+formulation. Adam (`optimizer="adam"`, default `learning_rate=0.1`) and
+full-batch SGD with zero momentum are also available; set SGD's learning rate
+explicitly because the default rate is intended for Adam:
 
 ```python
 sgd_model = SiGMoiD(
@@ -63,7 +67,7 @@ sgd_model = SiGMoiD(
 ).fit(x)
 ```
 
-This is plain gradient ascent over the entire matrix, not minibatch training.
+SGD is plain gradient ascent over the entire matrix, not minibatch training.
 The optimizer setting also applies to `transform()`, `score()`, and selector
 fits. The shown `1e-4` is illustrative, not a validated or universally safe
 recommendation; stable rates depend on matrix shape.
@@ -88,13 +92,17 @@ maximum absolute logit, and probability-saturation fractions over time. See
 By default, convergence requires 100 consecutive iterations with relative
 penalized-objective change below `tol=1e-6`.
 
-An energy-normalized objective-gradient statistic is also available. With
-`alpha=0`, it reduces to the original authors' likelihood-gradient rule:
+An energy-normalized objective-gradient statistic is also available for
+gradient-based optimizers (`optimizer="adam"` or `"sgd"`). With `alpha=0`, it
+reduces to the original authors' likelihood-gradient rule:
 
 ```python
 authors_stopping_rule = SiGMoiD(
     n_components=4,
+    optimizer="sgd",
+    learning_rate=1e-4,
     alpha=0.0,
+    fit_intercept=False,
     stopping_rule="energy_gradient",
     tol=1e-3,
     patience=1,
@@ -104,9 +112,9 @@ authors_stopping_rule = SiGMoiD(
 This changes only the stopping decision; choose the optimizer, learning rate,
 initialization, and iteration budget separately when comparing procedures.
 
-`best_n_components_` is always populated. Read it together with
-`selection_rule_`, `eligible_n_components_`, and the convergence values in
-`cv_results_`. See [Interpreting model selection](docs/selecting-k.md).
+`best_n_components_` is always populated. Read it together with `summary_` and
+the convergence values in `cv_results_`. See [Interpreting model
+selection](docs/selecting-k.md).
 
 ## Parallel sweeps
 

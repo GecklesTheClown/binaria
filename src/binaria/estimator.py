@@ -1,9 +1,7 @@
 """Public scikit-learn-style estimator."""
 
 import copy
-import math
 from collections.abc import Sequence
-from numbers import Integral, Real
 from typing import Literal
 
 import numpy as np
@@ -19,7 +17,14 @@ from binaria._optim import (
 )
 from binaria._optim import fit as _fit_core
 from binaria.callbacks import Callback, History
-from binaria.validation import to_output, validate_binary_matrix
+from binaria.validation import (
+    ValidatedFitHyperparameters,
+    to_output,
+    validate_binary_matrix,
+    validate_fit_hyperparameters,
+    validate_nonnegative_real,
+    validate_positive_int,
+)
 
 
 # The ignore comment on the next line is confirmed needed, not preemptive:
@@ -34,7 +39,9 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
     Decomposes a binary (samples, features) matrix into a sample-specific
     latent factor ``embedding_`` (S x K) and shared feature loadings
     ``components_`` (K x N) via a logistic link: the fitted probability of
-    entry (s, i) being 1 is ``sigmoid(-(embedding_ @ components_))[s, i]``.
+    entry (s, i) being 1 is ``sigmoid(-(embedding_ @ components_) + intercept_)[s, i]``
+    when ``fit_intercept=True`` (the default), or
+    ``sigmoid(-(embedding_ @ components_))[s, i]`` when ``fit_intercept=False``.
 
     Parameters
     ----------
@@ -60,8 +67,10 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
         continue to use objective change because their energy matrix is
         frozen.
     learning_rate : float, default=0.1
-        Optimizer learning rate. The default is provisional and intended
-        for Adam; choose an explicit value when using SGD.
+        Optimizer learning rate for ``optimizer="adam"`` and ``"sgd"``
+        (ignored by the default ``optimizer="squarem"``). The default is
+        provisional and intended for Adam; choose an explicit value when
+        using SGD.
     optimizer : {"squarem", "adam", "sgd"}, default="squarem"
         Optimizer used for every optimization path, including the beta-only
         fits performed by ``transform`` and ``score``. ``"squarem"`` is
@@ -216,7 +225,7 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
         # tooling (Pipeline, etc.) specifically expect.
         check_is_fitted(self, attributes=["_core"])
 
-    def _prepare_callbacks(self) -> tuple[list[Callback], History]:
+    def _prepare_callbacks(self, *, history_every: int) -> tuple[list[Callback], History]:
         # Deep copy, not the stored objects directly: constructor
         # parameters must stay inert (sklearn's clone() contract), and
         # History/Checkpoint are stateful -- reusing the same instance
@@ -229,66 +238,27 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
             # configuration -- only constructed here if the caller didn't
             # already supply their own History (whose own `every` then
             # takes precedence over history_every).
-            history = History(every=self.history_every)
+            history = History(every=history_every)
             callbacks.append(history)
         return callbacks, history
 
-    def _validate_hyperparameters(self) -> None:
-        if (
-            not isinstance(self.n_components, Integral)
-            or isinstance(self.n_components, bool)
-            or self.n_components < 1
-        ):
-            raise ValueError(f"n_components must be a positive int, got {self.n_components!r}")
-        if (
-            not isinstance(self.max_iter, Integral)
-            or isinstance(self.max_iter, bool)
-            or self.max_iter < 1
-        ):
-            raise ValueError(f"max_iter must be a positive int, got {self.max_iter!r}")
-        if not isinstance(self.tol, Real) or not math.isfinite(self.tol) or self.tol < 0:
-            raise ValueError(f"tol must be a finite non-negative number, got {self.tol!r}")
-        if (
-            not isinstance(self.patience, Integral)
-            or isinstance(self.patience, bool)
-            or self.patience < 1
-        ):
-            raise ValueError(f"patience must be a positive int, got {self.patience!r}")
-        if self.stopping_rule not in ("objective", "energy_gradient"):
-            raise ValueError(
-                "stopping_rule must be 'objective' or 'energy_gradient', "
-                f"got {self.stopping_rule!r}"
-            )
-        if (
-            not isinstance(self.learning_rate, Real)
-            or not math.isfinite(self.learning_rate)
-            or self.learning_rate <= 0
-        ):
-            raise ValueError(
-                f"learning_rate must be a finite positive number, got {self.learning_rate!r}"
-            )
-        if not isinstance(self.alpha, Real) or not math.isfinite(self.alpha) or self.alpha < 0:
-            raise ValueError(f"alpha must be a finite non-negative number, got {self.alpha!r}")
-        if not isinstance(self.fit_intercept, bool):
-            raise ValueError(f"fit_intercept must be a bool, got {self.fit_intercept!r}")
-        if self.gradient not in ("analytic", "autograd"):
-            raise ValueError(f"gradient must be 'analytic' or 'autograd', got {self.gradient!r}")
-        if self.dtype not in (torch.float32, torch.float64):
-            raise ValueError(f"dtype must be torch.float32 or torch.float64, got {self.dtype!r}")
-        if self.random_state is not None and (
-            not isinstance(self.random_state, Integral)
-            or isinstance(self.random_state, bool)
-            or self.random_state < 0
-        ):
-            raise ValueError(
-                f"random_state must be a non-negative int or None, got {self.random_state!r}"
-            )
-        if (
-            not isinstance(self.history_every, Integral)
-            or isinstance(self.history_every, bool)
-            or self.history_every < 1
-        ):
-            raise ValueError(f"history_every must be a positive int, got {self.history_every!r}")
+    def _validate_hyperparameters(self) -> tuple[int, float, int, ValidatedFitHyperparameters]:
+        n_components = validate_positive_int(self.n_components, "n_components")
+        alpha = validate_nonnegative_real(self.alpha, "alpha")
+        history_every = validate_positive_int(self.history_every, "history_every")
+        hp = validate_fit_hyperparameters(
+            max_iter=self.max_iter,
+            tol=self.tol,
+            patience=self.patience,
+            stopping_rule=self.stopping_rule,
+            learning_rate=self.learning_rate,
+            optimizer=self.optimizer,
+            gradient=self.gradient,
+            fit_intercept=self.fit_intercept,
+            dtype=self.dtype,
+            random_state=self.random_state,
+        )
+        return n_components, alpha, history_every, hp
 
     def fit(self, x: object, y: object = None) -> "SiGMoiD":
         """
@@ -308,40 +278,40 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
         self : SiGMoiD
         """
         del y
-        self._validate_hyperparameters()
+        n_components, alpha, history_every, hp = self._validate_hyperparameters()
         device = torch.device(self.device) if self.device is not None else None
-        data = validate_binary_matrix(x, dtype=self.dtype, device=device)
+        data = validate_binary_matrix(x, dtype=hp.dtype, device=device)
         n_samples, n_features = data.shape
 
         generator = None
-        if self.random_state is not None:
-            generator = torch.Generator(device=data.device).manual_seed(self.random_state)
+        if hp.random_state is not None:
+            generator = torch.Generator(device=data.device).manual_seed(hp.random_state)
 
-        intercept = empirical_intercept(data) if self.fit_intercept else None
+        intercept = empirical_intercept(data) if hp.fit_intercept else None
         core = Core(
             n_samples=n_samples,
             n_features=n_features,
-            n_components=self.n_components,
-            dtype=self.dtype,
+            n_components=n_components,
+            dtype=hp.dtype,
             device=data.device,
             generator=generator,
-            fit_intercept=self.fit_intercept,
+            fit_intercept=hp.fit_intercept,
             intercept=intercept,
         )
 
-        callbacks, history = self._prepare_callbacks()
+        callbacks, history = self._prepare_callbacks(history_every=history_every)
 
         result = _fit_core(
             core,
             data,
-            max_iter=self.max_iter,
-            tol=self.tol,
-            patience=self.patience,
-            stopping_rule=self.stopping_rule,
-            lr=self.learning_rate,
-            optimizer=self.optimizer,
-            gradient=self.gradient,
-            alpha=self.alpha,
+            max_iter=hp.max_iter,
+            tol=hp.tol,
+            patience=hp.patience,
+            stopping_rule=hp.stopping_rule,
+            lr=hp.learning_rate,
+            optimizer=hp.optimizer,
+            gradient=hp.gradient,
+            alpha=alpha,
             callbacks=callbacks,
         )
 
@@ -364,6 +334,7 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
         # energy (and frozen intercept when present). Keep autograd and
         # objective stopping for compatibility.
         n_samples = data.shape[0]
+        n_components = int(self.n_components)
         frozen_energy = self._core.energy.detach().clone()
         frozen_intercept = (
             self._core.intercept.detach().clone() if self._core.intercept is not None else None
@@ -371,9 +342,9 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
         new_core = Core(
             n_samples=n_samples,
             n_features=data.shape[1],
-            n_components=self.n_components,
+            n_components=n_components,
             dtype=self.dtype,
-            beta=torch.zeros(n_samples, self.n_components, dtype=self.dtype, device=data.device),
+            beta=torch.zeros(n_samples, n_components, dtype=self.dtype, device=data.device),
             energy=frozen_energy,
             fit_intercept=frozen_intercept is not None,
             intercept=frozen_intercept,
@@ -383,12 +354,12 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
             data,
             trainable="beta",
             gradient="autograd",
-            max_iter=self.max_iter,
-            tol=self.tol,
-            patience=self.patience,
-            lr=self.learning_rate,
+            max_iter=int(self.max_iter),
+            tol=float(self.tol),
+            patience=int(self.patience),
+            lr=float(self.learning_rate),
             optimizer=self.optimizer,
-            alpha=self.alpha,
+            alpha=float(self.alpha),
         )
 
         return new_core.beta.detach()
@@ -489,7 +460,7 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
         scoring_core = Core(
             n_samples=data.shape[0],
             n_features=data.shape[1],
-            n_components=self.n_components,
+            n_components=int(self.n_components),
             dtype=self.dtype,
             beta=beta,
             energy=self._core.energy.detach(),
@@ -534,7 +505,7 @@ class SiGMoiD(TransformerMixin, BaseEstimator):  # type: ignore[misc]
         ----------
         n_samples : int, default=1
         random_state : int or None, default=None
-            Seeds a local generator for this call only -- unlike `fit`,
+            Seeds a local generator for this call only -- like `fit`,
             does not touch global RNG state.
         output : {"numpy", "torch"}, default="numpy"
 

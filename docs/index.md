@@ -9,8 +9,12 @@ alongside the reported convergence diagnostics.
 
 ## Optimizers
 
-Adam remains the default with `learning_rate=0.1`. Plain gradient ascent is
-available through PyTorch's full-batch, zero-momentum SGD implementation:
+SQUAREM-accelerated majorization-minimization (`optimizer="squarem"`,
+learning-rate-free) is the default optimizer, paired with a per-feature
+log-odds intercept (`fit_intercept=True`) and `alpha=0.03`. Adam
+(`optimizer="adam"`, default `learning_rate=0.1`) and plain gradient ascent
+through PyTorch's full-batch, zero-momentum SGD implementation are also
+available:
 
 ```python
 from binaria import SiGMoiD

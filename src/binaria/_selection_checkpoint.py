@@ -1,11 +1,11 @@
 """Sweep identity and atomic checkpoint persistence."""
 
 import hashlib
-import os
 from pathlib import Path
 
 import torch
 
+from binaria._io import atomic_write
 from binaria._selection_jobs import _FitJob
 
 
@@ -33,13 +33,11 @@ def _write_checkpoint(
     corrupt checkpoint where a good one used to be. That failure would be
     especially cruel here, since the whole point is surviving being killed.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.parent / (path.name + ".tmp")
-    torch.save(
-        {"fingerprint": fingerprint, "rows": list(completed.items()), "seeds": seeds},
-        tmp_path,
-    )
-    os.replace(tmp_path, path)
+    with atomic_write(path) as tmp_path:
+        torch.save(
+            {"fingerprint": fingerprint, "rows": list(completed.items()), "seeds": seeds},
+            tmp_path,
+        )
 
 
 def _load_checkpoint(
@@ -59,8 +57,7 @@ def _load_checkpoint(
     stale checkpoint and refitting -- discards hours of compute just as
     silently.
     """
-    # weights_only=False: this reads a file this package wrote itself.
-    state = torch.load(path, weights_only=False)
+    state = torch.load(path, weights_only=True)
     stored = state["fingerprint"]
     if stored != fingerprint:
         differing = sorted(

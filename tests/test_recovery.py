@@ -1,8 +1,8 @@
 """
 Does selection actually find the true k?
 
-Most selection tests check the *machinery* -- masking, score ranking, and
-the parsimony window. These check the thing the machinery exists for.
+Most selection tests check the *machinery* -- masking and score ranking.
+These check the thing the machinery exists for.
 
 Assertions are on the *selected k*, never on beta or E -- the GL(K) gauge
 freedom makes those meaningless to compare.
@@ -251,16 +251,14 @@ def test_under_convergence_selects_the_largest_k_in_the_grid() -> None:
     scores = selector.summary_["mean_score"]
     components = selector.summary_["n_components"]
 
-    # The pathology lives in the RANKING, which is what the criterion
-    # actually reports. Whether it becomes best_n_components_ depends on
-    # the one-SD window: parsimony can pick a smaller k instead. Both
-    # outcomes are wrong and neither is about the data -- which is why the
-    # assertion is on the ranking rather than on the final pick.
+    # The pathology lives in the ranking itself: below the iteration floor,
+    # held-out score rises monotonically with k and max-HLL picks the top
+    # of the grid regardless of the true rank.
     assert list(scores) == sorted(scores), (
         "under-convergence should make held-out score rise monotonically with k"
     )
     assert components[int(np.argmax(scores))] == max(components)
-    assert selector.selection_rule_ in {"best_score", "parsimony"}
+    assert selector.best_n_components_ == max(components)
 
 
 @pytest.mark.slow
@@ -301,7 +299,7 @@ def test_a_larger_iteration_budget_converges_the_penalized_cells() -> None:
 
 
 @pytest.mark.slow
-def test_one_sd_rule_reaches_identifiable_rank_at_this_size() -> None:
+def test_max_hll_reaches_identifiable_rank_at_this_size() -> None:
     # Reaches the rank identified by the oracle at the same seed under the
     # default SQUAREM + intercept configuration.
     logits = _true_logits(100, 50, true_k=4, density=0.5, seed=3)
@@ -343,13 +341,12 @@ def test_regression_pin_selected_k(
     # pinned value above is measuring something different and must be
     # re-derived rather than adjusted.
     assert selector.cv_results_["converged"].mean() == pytest.approx(2.0 / 3.0)
-    assert selector.selection_rule_ in {"best_score", "parsimony"}
 
 
 def test_true_k_must_not_sit_at_either_end_of_the_candidate_grid() -> None:
     # A design rule for every recovery test, learned from a pin that was
     # passing for no reason. The bottom of the grid is reachable by
-    # parsimony's tie-break and the top by under-convergence, so a test
+    # exact-tie breaking and the top by under-convergence, so a test
     # whose true_k sits at either end can pass without selection working
     # at all. The grid used throughout this file is [2, 3, 4, 6, 8], so
     # usable true_k values are 3, 4 and 6.

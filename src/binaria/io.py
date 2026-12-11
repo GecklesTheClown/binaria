@@ -1,16 +1,21 @@
 """Save and load fitted SiGMoiD estimators."""
 
 import importlib.metadata
-import os
 from dataclasses import asdict
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from binaria._core import Core
+from binaria._io import atomic_write
 from binaria.callbacks import History
 from binaria.estimator import SiGMoiD
 from binaria.validation import to_output
+
+
+def _plain_value(value: object) -> object:
+    return value.item() if isinstance(value, np.generic) else value
 
 
 def save(estimator: SiGMoiD, path: str | Path) -> None:
@@ -30,14 +35,21 @@ def save(estimator: SiGMoiD, path: str | Path) -> None:
     """
     estimator._check_is_fitted()
 
+    params = {key: _plain_value(value) for key, value in estimator.get_params().items()}
+    # Callbacks are fit-time hooks (and may be unpicklable local classes or
+    # file-backed loggers); fitted history_ is already serialized below.
+    params["callbacks"] = None
+
     state = {
         "metadata": {
             "package_version": importlib.metadata.version("binaria"),
             "dtype": str(estimator._core.beta.dtype),
-            "n_components": estimator.n_components,
-            "random_state": estimator.random_state,
+            "n_components": int(estimator.n_components),
+            "random_state": (
+                int(estimator.random_state) if estimator.random_state is not None else None
+            ),
         },
-        "params": estimator.get_params(),
+        "params": params,
         "model_state_dict": estimator._core.state_dict(),
         "n_iter_": estimator.n_iter_,
         "fit_time_": estimator.fit_time_,
@@ -46,14 +58,8 @@ def save(estimator: SiGMoiD, path: str | Path) -> None:
         "history_": asdict(estimator.history_),
     }
 
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # Same atomic-write pattern as callbacks.Checkpoint, for the same
-    # reason: a process killed mid-write must not corrupt a previously-good
-    # save file.
-    tmp_path = path.parent / (path.name + ".tmp")
-    torch.save(state, tmp_path)
-    os.replace(tmp_path, path)
+    with atomic_write(Path(path)) as tmp_path:
+        torch.save(state, tmp_path)
 
 
 def load(path: str | Path, *, map_location: str | torch.device | None = "cpu") -> SiGMoiD:
@@ -73,9 +79,7 @@ def load(path: str | Path, *, map_location: str | torch.device | None = "cpu") -
     estimator : SiGMoiD
         A fitted estimator, equivalent to the one that was saved.
     """
-    # weights_only=False: this reads back a file this package wrote itself,
-    # not an untrusted one -- same reasoning as callbacks.load_checkpoint.
-    state = torch.load(path, weights_only=False, map_location=map_location)
+    state = torch.load(path, weights_only=True, map_location=map_location)
 
     params = dict(state["params"])
     # Before patience existed, one qualifying relative change stopped a fit.
